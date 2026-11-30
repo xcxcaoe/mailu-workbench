@@ -1,0 +1,2 @@
+virtual_alias_maps = socketmap:unix:/overrides/mailu-domain-copy.sock:domaincopy, socketmap:unix:/tmp/podop.socket:alias
+message_size_limit = 209715200

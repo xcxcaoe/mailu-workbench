@@ -1,0 +1,28 @@
+# Databases & indexes
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Secrets & environment
+mailu.env
+.env
+*.pem
+*.key
+*.crt
+certs/
+dkim/
+
+# Runtime & user mail data
+mail/
+data/
+backups/
+*.sock
+*.log
+
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo

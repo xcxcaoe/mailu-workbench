@@ -1,0 +1,110 @@
+version: '3.7'
+services:
+  resolver:
+    image: ghcr.io/mailu/unbound:2024.06
+    restart: always
+    env_file: mailu.env
+    networks:
+      default:
+        ipv4_address: 172.20.0.254
+  front:
+    image: ghcr.io/mailu/nginx:2024.06
+    restart: always
+    env_file: mailu.env
+    ports:
+    - 80:80
+    - 443:443
+    - '25:25'
+    - 465:465
+    - 587:587
+    - 110:110
+    - 995:995
+    - 143:143
+    - 993:993
+    volumes:
+    - /opt/mailu/certs:/certs:ro
+    - /opt/mailu/nginx-overrides:/overrides:ro
+    depends_on:
+    - resolver
+    dns:
+    - 172.20.0.254
+  admin:
+    image: ghcr.io/mailu/admin:2024.06
+    restart: always
+    env_file: mailu.env
+    volumes:
+    - /opt/mailu/data/data:/data
+    - /opt/mailu/data/dkim:/dkim
+    - /opt/mail-control/overrides/mailu-utils.py:/app/mailu/utils.py:ro
+    depends_on:
+    - redis
+    - resolver
+    dns:
+    - 172.20.0.254
+  imap:
+    image: ghcr.io/mailu/dovecot:2024.06
+    restart: always
+    env_file: mailu.env
+    volumes:
+    - /opt/mailu/data/mail:/mail
+    - /opt/mailu/data/overrides/dovecot:/overrides:ro
+    depends_on:
+    - front
+    - resolver
+    dns:
+    - 172.20.0.254
+  smtp:
+    image: ghcr.io/mailu/postfix:2024.06
+    restart: always
+    env_file: mailu.env
+    volumes:
+    - /opt/mailu/data/overrides/postfix:/overrides:ro
+    depends_on:
+    - front
+    - resolver
+    dns:
+    - 172.20.0.254
+  webmail:
+    image: ghcr.io/mailu/webmail:2024.06
+    restart: always
+    env_file: mailu.env
+    volumes:
+    - /opt/mailu/data/webmail:/data
+    - /opt/mail-control/overrides/99-mail-control-upload.ini:/etc/php83/conf.d/99-mail-control-upload.ini:ro
+    - /opt/mail-control/overrides/webmail-application.ini:/defaults/application.ini:ro
+    - /opt/mail-control/overrides/nginx-webmail.conf:/conf/nginx-webmail.conf:ro
+    - /opt/mailu/data/webmail/_data_/_default_/plugins/mail-control-upload:/data/_data_/_default_/plugins/mail-control-upload:ro
+    depends_on:
+    - front
+    - resolver
+    dns:
+    - 172.20.0.254
+  redis:
+    image: redis:7-alpine
+    restart: always
+    volumes:
+    - /opt/mailu/data/redis:/data
+    depends_on:
+    - resolver
+    dns:
+    - 172.20.0.254
+  antispam:
+    image: ghcr.io/mailu/rspamd:2024.06
+    restart: always
+    env_file: mailu.env
+    volumes:
+    - /opt/mailu/data/filter:/var/lib/rspamd
+    - /opt/mailu/data/dkim:/dkim:ro
+    - /opt/mailu/data/overrides/rspamd:/etc/rspamd/override.d:ro
+    depends_on:
+    - front
+    - redis
+    - resolver
+    dns:
+    - 172.20.0.254
+networks:
+  default:
+    driver: bridge
+    ipam:
+      config:
+      - subnet: 172.20.0.0/16

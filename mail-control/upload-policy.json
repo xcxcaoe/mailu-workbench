@@ -1,0 +1,7 @@
+{
+  "hard_max_mb": 100,
+  "max_count": 100,
+  "message_mb": 200,
+  "single_mb": 100,
+  "total_mb": 100
+}
