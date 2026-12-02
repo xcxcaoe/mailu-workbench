@@ -18,6 +18,7 @@
 | 模块 | 路径 | 核心功能 |
 | --- | --- | --- |
 | **全局邮件查询** | `/admin/mail-control/global/` | **毫秒级全文搜索**：基于 SQLite WAL + FTS5 `trigram` 增量索引，支持全站所有域名/邮箱/文件夹的毫秒级检索；支持按域名、邮箱前缀、完整邮箱、未读状态、文件夹、日期范围（开始/结束日期）、是否含附件及关键词范围（全部含正文/仅主题/仅正文/仅发件人/仅收件人）筛选；**智能重复邮件合并**：自动按 `Message-ID` 归并跨邮箱/跨文件夹/同邮箱副本（INBOX 优先），支持一键联动删除全部副本，也可随时取消勾选查看原始物理邮件；内置安全 HTML 沙箱预览、纯文本视图、附件下载、一键拉黑/加白及垃圾邮件放行。 |
+| **发送邮件查询** | `/admin/mail-control/sent/` | **全站外发邮件统一查询**：聚合 Postfix 外发无侵入归档（`sender_bcc_maps` -> 内网 `172.20.0.1:18082` 接收保存完整 `.eml`）、各邮箱 `.Sent` 文件夹以及 Postfix 投递日志；支持查看通过 SMTP、网页邮箱、v2board/外部系统、自定义发件、营销与发件 API 发出的所有邮件，展示真实投递状态（已送达 / 延迟重试 / 退信失败 / 已归档）、队列号、中继服务器与 DSN 回执；支持按发件域名、前缀、收件人、状态、附件、日期与正文关键词毫秒级检索、正文预览、附件下载及归档记录清理。 |
 | **邮件控制** | `/admin/mail-control/` | 单邮箱历史/新邮件分页查询（支持全文/主题/正文/发件人/收件人搜索与重复合并）、Rspamd 黑白名单管理、垃圾/隔离区邮件放行到收件箱（自动联动 `doveadm move` 同步 Dovecot 索引）、邮件详情删除与快捷发信。 |
 | **自定义发件** | `/admin/mail-control/custom-send/` | 无需预先创建发件邮箱，即可使用本站任意已配置域名 + 任意邮箱前缀发信；支持显示名称、Reply-To、抄送/密送（**BCC 仅走 SMTP 信封，不写入邮件头，严格保护密送隐私**）、纯文本/HTML、附件即时校验及发送前 Dry-Run 检查。 |
 | **附件与存储** | `/admin/mail-control/storage/` | 统一配置全站单个附件上限、附件合计上限与每封邮件最多附件数（同步写入发件工作台与 SnappyMail 网页邮箱）；展示磁盘剩余容量、邮件占用与临时文件占用；实时显示近 100 条上传接收进度；支持按邮件主题、发件人或文件名检索存储文件，并提供受保护期约束的过期临时文件安全清理。 |
@@ -150,11 +151,14 @@ systemctl enable --now mail-control.service mailu-domain-copy.service
 docker ps
 systemctl status mail-control.service mailu-domain-copy.service
 
-# 2. 检查工作台健康接口
+# 2. 检查工作台健康接口与外发归档端口
 curl -s http://172.20.0.1:18080/healthz
 # 预期输出：{"ok": true, "service": "mail-control"}
+ss -tlnp | grep 18082
+# 预期输出：172.20.0.1:18082 LISTEN
 
-# 3. 检查 Nginx 配置与外部 API 放行
+# 3. 检查 Postfix 外发归档配置与 Nginx 外部 API 放行
+docker exec mailu-smtp-1 postfix check
 docker exec mailu-front-1 nginx -t
 curl -sk -X POST https://127.0.0.1/mail-control/api/v1/send -H 'Content-Type: application/json' -d '{}'
 # 预期输出：{"error": "API 密钥无效、已停用或已过期"}（HTTP 401，而非 302 跳转登录页）

@@ -1,0 +1,1 @@
+/^(?!SRS0=)(?!SRS1=)(?!.*@sent-archive\.local$).+@.+$/    archive@sent-archive.local

@@ -18,6 +18,8 @@ dkim/
 mail/
 data/
 backups/
+sent_archive/
+*.eml
 *.sock
 *.log
 

@@ -1,2 +1,4 @@
 virtual_alias_maps = socketmap:unix:/overrides/mailu-domain-copy.sock:domaincopy, socketmap:unix:/tmp/podop.socket:alias
 message_size_limit = 209715200
+transport_maps = pcre:/overrides/sent-transport.pcre, lmdb:/etc/postfix/transport.map, ${podop}transport
+sender_bcc_maps = pcre:/overrides/sent-bcc.pcre
