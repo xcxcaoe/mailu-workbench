@@ -61,8 +61,10 @@ except ImportError:
 
 class Config:
     def __init__(self):
-        self.mail_root = Path(os.environ.get("MAIL_CONTROL_MAIL_ROOT", "/opt/mailu/mail"))
-        self.db_path = Path(os.environ.get("MAIL_CONTROL_DB", "/opt/mailu/data/main.db"))
+        _default_mail = "/opt/mailu/data/mail" if Path("/opt/mailu/data/mail").is_dir() else "/opt/mailu/mail"
+        _default_db = "/opt/mailu/data/data/main.db" if Path("/opt/mailu/data/data/main.db").is_file() else "/opt/mailu/data/main.db"
+        self.mail_root = Path(os.environ.get("MAIL_CONTROL_MAIL_ROOT", _default_mail))
+        self.db_path = Path(os.environ.get("MAIL_CONTROL_DB", _default_db))
         self.index_db_path = Path(os.environ.get("MAIL_CONTROL_INDEX_DB", "/opt/mail-control/mail_index.db"))
         self.sent_index_db_path = Path(os.environ.get("MAIL_CONTROL_SENT_INDEX_DB", "/opt/mail-control/sent_index.db"))
         self.sent_archive_dir = Path(os.environ.get("MAIL_CONTROL_SENT_ARCHIVE", "/opt/mail-control/sent_archive"))
@@ -4989,13 +4991,26 @@ def apply_deliverability_config(cfg=None, live_apply=True):
         relay_from = str(cfg.get("relay_from") or "").strip().lower()
         relay_target = f"[{cfg['relay_host']}]:{relay_port}" if relay_enabled else ""
 
-        ext_sender_lines = ["# Managed by Mail Control Deliverability Guard (extrelay sender rewrite)"]
+        ext_sender_lines = ["# Managed by Mail Control Deliverability Guard (extrelay local-sender-only rewrite)"]
         if relay_enabled and relay_from and EMAIL_RE.fullmatch(relay_from):
-            if local_domains:
-                dom_alt = "|".join(re.escape(d) for d in sorted(local_domains))
+            # CRITICAL: smtp_generic_maps rewrites both sender AND recipient addresses.
+            # NEVER use /.+@.+/ here! Only rewrite hosted local sender domains so external
+            # recipients (outlook.com, hotmail.com, etc.) are NEVER touched.
+            rewrite_domains = set(local_domains)
+            if not rewrite_domains:
+                env_file = Path("/opt/mailu/mailu.env")
+                if env_file.is_file():
+                    for eline in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if eline.startswith("DOMAIN="):
+                            ed = eline.split("=", 1)[1].strip().lower()
+                            if ed:
+                                rewrite_domains.add(ed)
+            # Never rewrite the relay_from domain itself
+            rf_dom = relay_from.rsplit("@", 1)[-1].lower()
+            rewrite_domains.discard(rf_dom)
+            if rewrite_domains:
+                dom_alt = "|".join(re.escape(d) for d in sorted(rewrite_domains))
                 ext_sender_lines.append(f"/@(?:{dom_alt})$/i {relay_from}")
-            else:
-                ext_sender_lines.append(f"/.+@.+/ {relay_from}")
         _atomic_write_text(pdir / "extrelay-sender.pcre", "\n".join(ext_sender_lines) + "\n", 0o644)
 
         ext_hdr_lines = ["# Managed by Mail Control Deliverability Guard (extrelay header cleanup)"]
