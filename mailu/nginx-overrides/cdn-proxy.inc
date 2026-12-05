@@ -1,5 +1,7 @@
 # CDN-aware proxy setup (single header definitions, no duplicates)
 proxy_set_header Host $effective_host;
+# Normalize split HTTP/2 Cookie headers from upstream CDN into a single RFC 6265 Cookie header
+proxy_set_header Cookie $http_cookie;
 proxy_set_header X-Real-IP $effective_client_ip;
 proxy_set_header X-Real-Port $remote_port;
 proxy_hide_header True-Client-IP;
