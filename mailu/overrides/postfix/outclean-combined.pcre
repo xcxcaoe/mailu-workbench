@@ -1,0 +1,4 @@
+# Managed by Mail Control Deliverability Guard (Mailu outclean + @swift.generated pre-DKIM fix)
+/^\s*(Received|User-Agent|X-(Enigmail|Mailer|Originating-IP|Pgp-Agent)):/	IGNORE
+/^\s*(Mime-Version:\s*[0-9\.]+)\s.+/  REPLACE $1
+/^Message-ID:\s*<([^@>\s]+)@swift\.generated>/i REPLACE Message-ID: <$1@example.com>

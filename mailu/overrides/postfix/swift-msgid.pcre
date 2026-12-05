@@ -1,0 +1,2 @@
+# Managed by Mail Control Deliverability Guard
+/^Message-ID:\s*<([^@>\s]+)@swift\.generated>/i REPLACE Message-ID: <$1@example.com>

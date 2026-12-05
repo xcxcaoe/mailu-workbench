@@ -1,6 +1,6 @@
 # Mailu 邮局与邮件工作台（Mailu Workbench）
 
-基于 **Mailu 2024.06**（Postfix + Dovecot + Rspamd + SnappyMail + Unbound + Nginx）构建的自托管企业邮局增强套件。在保留 Mailu 原生管理后台与安全体系的前提下，新增**邮件工作台（7 大核心模块）**、**域名全量抄送**、**全站统一附件策略**及**外部发件 API**。
+基于 **Mailu 2024.06**（Postfix + Dovecot + Rspamd + SnappyMail + Unbound + Nginx）构建的自托管企业邮局增强套件。在保留 Mailu 原生管理后台与安全体系的前提下，新增**邮件工作台（9 大核心模块）**、**投递护航反拉黑引擎**、**现代登录页与深浅色主题**、**域名全量抄送**、**全站统一附件策略**及**外部发件 API**。
 
 ---
 
@@ -13,6 +13,9 @@
 - **独立 DNS 解析**：Unbound（`172.20.0.254`）保障 SPF/DKIM/DMARC 校验稳定。
 - **域名邮件抄送（`mailu-domain-copy`）**：通过 Postfix `socketmap` 只读守护进程，支持同域/跨域名邮箱抄送规则。
 
+- **现代登录页与浅色 / 深色双主题**：美化 `/sso/login` 与 `/sso/pw_change` 为居中现代卡片（密码显隐、双入口按钮、语言切换），全站工作台、原生 Mailu 管理后台及 Rspamd 统一支持浅色 / Obsidian Dark 深色主题一键切换与首屏防闪烁。
+- **CDN 透传防跳源站**：通过 `cdn-proxy.inc` 与 `$effective_host` 保留前端 CDN 域名与真实客户端 IP，避免访问 CDN 域名时重定向回源站主机名。
+
 ### 2. 邮件工作台（`/admin/mail-control/`）
 
 | 模块 | 路径 | 核心功能 |
@@ -24,7 +27,8 @@
 | **附件与存储** | `/admin/mail-control/storage/` | 统一配置全站单个附件上限、附件合计上限与每封邮件最多附件数（同步写入发件工作台与 SnappyMail 网页邮箱）；展示磁盘剩余容量、邮件占用与临时文件占用；实时显示近 100 条上传接收进度；支持按邮件主题、发件人或文件名检索存储文件，并提供受保护期约束的过期临时文件安全清理。 |
 | **批量邮箱** | `/admin/mail-control/accounts/` | 按域名查看配额使用情况，批量创建邮箱（支持统一密码或自动生成随机密码、一键复制全部账号密码、导出 CSV、首次登录强制改密），支持邮箱关键词搜索过滤与批量删除（全局管理员账号受保护）。 |
 | **邮件营销** | `/admin/mail-control/marketing/` | 营销任务创建/复制/暂停/继续/定时发送/速率限制（每分钟发送上限），支持联系人分组与 CSV/批量导入、HTML 邮件模板管理与变量替换（`{{name}}`、`{{email}}` 等）、打开/点击追踪统计与任务投递详情日志。 |
-| **发件 API** | `/admin/mail-control/marketing/?tab=api` | 管理外部发件 API 密钥（生成、重置、过期时间、IP 白名单、默认模板与发件人绑定），提供单发 `POST /mail-control/api/v1/send` 与群发 `POST /mail-control/api/v1/batch-send`（支持 `X-API-Key` 或 `Authorization: Bearer` 认证，Nginx 层独立放行免 SSO 拦截），支持打开/点击追踪及在线测试命令生成。 |
+| **验证码与链接自动提取** | 全局/发送/控制阅读区 | 打开任意邮件自动识别简/繁体中文与英文 4–8 位验证码（OTP）及验证/激活链接，阅读区顶部高亮显示一键复制条。 |
+| **发件与只读接码 API** | `/admin/mail-control/marketing/?tab=api` | 管理外部发件 API 密钥（生成、重置、过期时间、IP 白名单、默认模板与发件人绑定），提供单发 `POST /mail-control/api/v1/send`、群发 `POST /mail-control/api/v1/batch-send`，并可选开启只读查信/接码权限（支持邮箱白名单 `*`、`*@域名` 或指定邮箱）提供 `GET /mail-control/api/v1/mails` 与 `GET /mail-control/api/v1/code`；支持 RFC 8058 一键退订头（`List-Unsubscribe` + `/mail-control/unsubscribe`）（支持 `X-API-Key` 或 `Authorization: Bearer` 认证，Nginx 层独立放行免 SSO 拦截），支持打开/点击追踪及在线测试命令生成。 |
 
 ---
 
@@ -101,6 +105,8 @@ cp -r /tmp/mailu-workbench/mailu/overrides /opt/mailu/data/
 将占位符 `__CHANGE_ME_PROXY_SECRET__` 替换为上面生成的 `$PROXY_SECRET`：
 ```bash
 sed -i "s/__CHANGE_ME_PROXY_SECRET__/${PROXY_SECRET}/g" /opt/mailu/nginx-overrides/mail-control.conf
+# 如使用 CDN 域名，将 example.com 替换为你的主域名（同时更新 Postfix Swift Message-ID 替换域）
+sed -i "s/example\\.com/你的主域名/g; s/example.com/你的主域名/g" /opt/mailu/nginx-overrides/mail-control-admin.conf /opt/mailu/data/overrides/postfix/swift-msgid.pcre /opt/mailu/data/overrides/postfix/outclean-combined.pcre
 ```
 
 ### 4. 部署 `/opt/mail-control` 与 Python 虚拟环境

@@ -1,0 +1,18 @@
+# Managed by Mail Control Deliverability Guard
+/@qq\.com$/i turtle:
+/@foxmail\.com$/i turtle:
+/@vip\.qq\.com$/i turtle:
+/@163\.com$/i turtle:
+/@126\.com$/i turtle:
+/@yeah\.net$/i turtle:
+/@sina\.com$/i turtle:
+/@sohu\.com$/i turtle:
+/@gmail\.com$/i polite:
+/@googlemail\.com$/i polite:
+/@outlook\.com$/i polite:
+/@hotmail\.com$/i polite:
+/@live\.com$/i polite:
+/@msn\.com$/i polite:
+/@yahoo\.com$/i polite:
+/@icloud\.com$/i polite:
+/@me\.com$/i polite:
