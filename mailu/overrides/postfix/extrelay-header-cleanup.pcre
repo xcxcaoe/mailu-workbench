@@ -1,0 +1,5 @@
+# Managed by Mail Control Deliverability Guard (extrelay header cleanup)
+/^\s*X-Spamd-Bar:/i IGNORE
+/^\s*X-Spam-Level:/i IGNORE
+/^\s*X-Mail-Control:\s*admin-api\s*$/i IGNORE
+/^\s*DKIM-Signature:/i IGNORE

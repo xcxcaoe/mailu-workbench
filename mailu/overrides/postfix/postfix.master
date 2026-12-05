@@ -1,1 +1,2 @@
 outclean/unix = outclean unix n - n - 0 cleanup -o header_checks=pcre:/overrides/outclean-combined.pcre -o nested_header_checks=
+extrelay/unix = extrelay unix - - n - - smtp -o syslog_name=postfix-extrelay -o smtp_tls_security_level=encrypt -o smtp_tls_wrappermode=yes -o smtp_header_checks=pcre:/overrides/extrelay-header-cleanup.pcre -o smtp_generic_maps=pcre:/overrides/extrelay-sender.pcre
