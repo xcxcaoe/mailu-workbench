@@ -1,4 +1,6 @@
 # Managed by Mail Control Deliverability Guard
+/^\s*X-Orig-Reply-To:/i IGNORE
+/^\s*X-Mail-Guard-Processed:/i IGNORE
 /^\s*X-Spamd-Bar:/i IGNORE
 /^\s*X-Spam-Level:/i IGNORE
 /^\s*X-Mail-Control:\s*admin-api\s*$/i IGNORE

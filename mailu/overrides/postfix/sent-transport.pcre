@@ -1,1 +1,1 @@
-/^archive@sent-archive\.local$/    smtp:[172.20.0.1]:18082
+/^archive@sent-archive\.local$/ archiver:[172.20.0.1]:18082

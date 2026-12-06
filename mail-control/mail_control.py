@@ -69,6 +69,7 @@ class Config:
         self.sent_index_db_path = Path(os.environ.get("MAIL_CONTROL_SENT_INDEX_DB", "/opt/mail-control/sent_index.db"))
         self.sent_archive_dir = Path(os.environ.get("MAIL_CONTROL_SENT_ARCHIVE", "/opt/mail-control/sent_archive"))
         self.archive_smtp_port = int(os.environ.get("MAIL_CONTROL_ARCHIVE_SMTP_PORT", "18082"))
+        self.guard_smtp_port = int(os.environ.get("MAIL_CONTROL_GUARD_SMTP_PORT", "18083"))
         self.marketing_db_path = Path(os.environ.get("MAIL_CONTROL_MARKETING_DB", "/opt/mail-control/marketing.db"))
         self.deliverability_path = Path(os.environ.get("MAIL_CONTROL_DELIVERABILITY", "/opt/mail-control/deliverability.json"))
         self.postfix_overrides_dir = Path(os.environ.get("MAIL_CONTROL_POSTFIX_OVERRIDES", "/opt/mailu/data/overrides/postfix"))
@@ -3963,10 +3964,10 @@ class SentMailIndex:
     """Unified index for archived outgoing .eml files, .Sent Maildir, and Postfix delivery logs."""
 
     LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+")
-    CLEANUP_MID_RE = re.compile(r"postfix/cleanup\[\d+\]: ([A-F0-9]+): message-id=<([^>]*)>")
+    CLEANUP_MID_RE = re.compile(r"postfix(?:-(?:reinject|fallback))?/(?:cleanup|outclean)\[\d+\]: ([A-F0-9]+): message-id=<([^>]*)>")
     QMGR_FROM_RE = re.compile(r"postfix/qmgr\[\d+\]: ([A-F0-9]+): from=<([^>]*)>, size=(\d+)")
     SMTP_DELIVERY_RE = re.compile(
-        r"postfix(?:-(?:polite|turtle|extrelay))?/(?:smtp|lmtp|polite|turtle|extrelay|discard|error)\[\d+\]: ([A-F0-9]+): to=<([^>]*)>,(?: orig_to=<[^>]*>,)? relay=([^,]+),.*?dsn=([^,]+), status=(sent|deferred|bounced) \((.*)\)$"
+        r"postfix(?:-(?:polite|turtle|extrelay|guard|archive|fallback))?/(?:smtp|lmtp|polite|turtle|extrelay|guard|archiver|discard|error)\[\d+\]: ([A-F0-9]+): to=<([^>]*)>,(?: orig_to=<[^>]*>,)? relay=([^,]+),.*?dsn=([^,]+), status=(sent|deferred|bounced) \((.*)\)$"
     )
 
     def __init__(self):
@@ -4266,7 +4267,7 @@ class SentMailIndex:
             if m3:
                 qid, to_a, relay, dsn, st, detail = m3.groups()
                 to_a = to_a.strip().lower()
-                if to_a == "archive@sent-archive.local" or "18082" in relay:
+                if to_a == "archive@sent-archive.local" or any(p in relay for p in (":18082", ":18083", ":10026", ":10027")):
                     continue
                 st_norm = st.strip()
                 if st_norm == "sent" and "Suppressed recipient" in detail:
@@ -4547,19 +4548,37 @@ class SentMailIndex:
 SENT_INDEX = SentMailIndex()
 
 
-# --- Deliverability Guard, Suppression, OTP Insights & Read API Module ---
+# --- Deliverability Guard, Smart OTP Sender Rewrite, DMARC Monitor, OTP Insights & Read API Module ---
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+import gzip as _gzip
+import zipfile as _zipfile
+import xml.etree.ElementTree as _ET
+from email.header import Header as _EmailHeader
+from email.parser import BytesHeaderParser as _BytesHeaderParser
 
 DELIVERABILITY_LOCK = threading.RLock()
 _POSTFIX_RELOAD_LOCK = threading.Lock()
 _LAST_POSTFIX_RELOAD = 0.0
 _APP_SECRET_CACHE = None
+_SMTP_CONTAINER_IP_CACHE = {"ip": "", "ts": 0.0}
+_DMARC_SYNC_LOCK = threading.Lock()
+_LAST_DMARC_SYNC = 0.0
 
 DELIVERABILITY_DEFAULTS = {
     "ipv4_only": True,
     "strip_internal_headers": True,
     "rewrite_swift_msgid": True,
     "swift_msgid_domain": "example.com",
+    "otp_rewrite_enabled": True,
+    "otp_source_domains": ["example.com"],
+    "otp_sender_email": "auth@example.com",
+    "otp_subject_keywords": [
+        "验证码", "驗證碼", "注册", "註冊", "忘记密码", "忘記密碼",
+        "找回密码", "找回密碼", "重置密码", "重置密碼", "登录验证",
+        "安全码", "校验码", "激活码", "动态码", "一次性密码",
+        "verification", "verify", "reset password", "forgot password",
+        "passcode", "otp", "security code", "login code",
+    ],
     "rate_limit_enabled": True,
     "turtle_domains": [
         "qq.com", "foxmail.com", "vip.qq.com",
@@ -4584,6 +4603,9 @@ DELIVERABILITY_DEFAULTS = {
     "relay_user": "",
     "relay_password": "",
     "relay_from": "",
+    "relay_preserve_reply_to": True,
+    "relay_as_fallback": True,
+    "dmarc_rua_email": "dmarc@example.com",
 }
 
 HARD_BOUNCE_DSN_SET = {"5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.6", "5.2.1"}
@@ -4668,7 +4690,7 @@ def _normalize_domain_list(value):
     result = []
     seen = set()
     for raw in items:
-        d = str(raw or "").strip().lower().lstrip("@").rstrip(".")
+        d = str(raw or "").strip().lower().lstrip("*@").lstrip("@").rstrip(".")
         if not d:
             continue
         if not DOMAIN_RE.fullmatch(d) or "." not in d:
@@ -4676,6 +4698,24 @@ def _normalize_domain_list(value):
         if d not in seen:
             seen.add(d)
             result.append(d)
+    return result
+
+
+def _normalize_keyword_list(value):
+    if isinstance(value, list):
+        items = value
+    else:
+        items = re.split(r"[,，;\n\r]+", str(value or ""))
+    result = []
+    seen = set()
+    for raw in items:
+        kw = re.sub(r"\s+", " ", str(raw or "").strip())
+        if not kw:
+            continue
+        low = kw.lower()
+        if low not in seen:
+            seen.add(low)
+            result.append(kw[:64])
     return result
 
 
@@ -4703,7 +4743,11 @@ def _validate_deliverability_payload(payload, current):
     if not isinstance(payload, dict):
         raise ValueError("配置格式必须为 JSON 对象")
     cfg = dict(current)
-    for bkey in ("ipv4_only", "strip_internal_headers", "rewrite_swift_msgid", "rate_limit_enabled", "auto_suppress_bounces", "relay_enabled"):
+    for bkey in (
+        "ipv4_only", "strip_internal_headers", "rewrite_swift_msgid",
+        "otp_rewrite_enabled", "rate_limit_enabled", "auto_suppress_bounces",
+        "relay_enabled", "relay_preserve_reply_to", "relay_as_fallback",
+    ):
         if bkey in payload:
             cfg[bkey] = bool(payload[bkey])
     if "swift_msgid_domain" in payload:
@@ -4712,9 +4756,26 @@ def _validate_deliverability_payload(payload, current):
             if not DOMAIN_RE.fullmatch(sd) or "." not in sd:
                 raise ValueError(f"Message-ID 替换域名无效：{sd}")
             cfg["swift_msgid_domain"] = sd
-    for dkey in ("turtle_domains", "polite_domains", "relay_domains"):
+    for dkey in ("turtle_domains", "polite_domains", "relay_domains", "otp_source_domains"):
         if dkey in payload:
             cfg[dkey] = _normalize_domain_list(payload[dkey])
+    if "otp_sender_email" in payload:
+        ose = str(payload["otp_sender_email"] or "").strip().lower()
+        if ose and not EMAIL_RE.fullmatch(ose):
+            raise ValueError(f"验证码专用发件邮箱格式无效：{ose}")
+        cfg["otp_sender_email"] = ose
+    if "otp_subject_keywords" in payload:
+        kws = _normalize_keyword_list(payload["otp_subject_keywords"])
+        if not kws and cfg.get("otp_rewrite_enabled"):
+            raise ValueError("启用验证码智能发件转换时，至少填写一个识别关键词")
+        if kws:
+            cfg["otp_subject_keywords"] = kws
+    if "dmarc_rua_email" in payload:
+        rua = str(payload["dmarc_rua_email"] or "").strip().lower()
+        if rua and not EMAIL_RE.fullmatch(rua):
+            raise ValueError(f"DMARC 报表接收邮箱格式无效：{rua}")
+        if rua:
+            cfg["dmarc_rua_email"] = rua
     for ikey, lo, hi, label in (
         ("turtle_concurrency", 1, 20, "慢速队列并发数"),
         ("turtle_rate_delay_sec", 0, 300, "慢速队列间隔秒数"),
@@ -4759,6 +4820,8 @@ def _validate_deliverability_payload(payload, current):
         cfg["relay_from"] = rf
     if cfg["relay_enabled"] and not cfg["relay_host"]:
         raise ValueError("启用外部 SMTP 中继时，请填写 SMTP 主机地址")
+    if cfg["otp_rewrite_enabled"] and not cfg.get("otp_sender_email"):
+        raise ValueError("启用验证码智能发件转换时，请填写目标专用发件邮箱（如 auth@example.com）")
     return cfg
 
 
@@ -4789,6 +4852,364 @@ def _atomic_write_text(path, content, mode=0o644):
                 pass
 
 
+def _local_hosted_domains():
+    doms = {d["name"].lower() for d in list_domains()}
+    if not doms:
+        env_file = Path("/opt/mailu/mailu.env")
+        if env_file.is_file():
+            try:
+                for eline in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if eline.startswith("DOMAIN="):
+                        ed = eline.split("=", 1)[1].strip().lower()
+                        if ed:
+                            doms.add(ed)
+            except OSError:
+                pass
+    return doms
+
+
+def _ensure_mailu_alias(alias_email, destination_email, comment="Managed by Deliverability Guard"):
+    alias_norm = str(alias_email or "").strip().lower()
+    dest_norm = str(destination_email or "").strip().lower()
+    if not EMAIL_RE.fullmatch(alias_norm) or not EMAIL_RE.fullmatch(dest_norm):
+        return False
+    localpart, dom = alias_norm.rsplit("@", 1)
+    if not CONFIG.db_path.is_file():
+        return False
+    try:
+        con = sqlite3.connect(CONFIG.db_path, timeout=5)
+        try:
+            has_dom = con.execute("SELECT 1 FROM domain WHERE LOWER(name) = ?", (dom,)).fetchone()
+            if not has_dom:
+                return False
+            has_user = con.execute("SELECT 1 FROM user WHERE LOWER(email) = ?", (alias_norm,)).fetchone()
+            if has_user:
+                return True
+            has_alias = con.execute("SELECT 1 FROM alias WHERE LOWER(email) = ?", (alias_norm,)).fetchone()
+            if has_alias:
+                return True
+            today = datetime.date.today().isoformat()
+            with con:
+                con.execute(
+                    "INSERT INTO alias(created_at, updated_at, comment, localpart, destination, domain_name, email, wildcard) "
+                    "VALUES (?, NULL, ?, ?, ?, ?, ?, 0)",
+                    (today, comment[:250], localpart, dest_norm, dom, alias_norm),
+                )
+            return True
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+
+
+# --- Smart Transactional / OTP Sender Rewrite & Pre-DKIM Outbound Guard (Port 18083 -> 10026) ---
+def is_otp_or_auth_subject(subject, cfg=None):
+    cfg = cfg or deliverability_config()
+    subj = str(subject or "").strip()
+    if not subj:
+        return False
+    subj_low = subj.lower()
+    keywords = cfg.get("otp_subject_keywords") or DELIVERABILITY_DEFAULTS["otp_subject_keywords"]
+    for raw_kw in keywords:
+        kw = str(raw_kw or "").strip().lower()
+        if not kw:
+            continue
+        if kw.isascii() and len(kw) <= 4 and kw.isalnum():
+            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", subj_low):
+                return True
+        elif kw in subj_low:
+            return True
+    return False
+
+
+def _format_rfc5322_from_header(display_name, email_addr):
+    addr = str(email_addr or "").strip().lower()
+    disp = re.sub(r"[\r\n]+", " ", str(display_name or "").strip())
+    if disp:
+        try:
+            disp.encode("ascii")
+            escaped = disp.replace("\\", "\\\\").replace('"', '\\"')
+            return f'From: "{escaped}" <{addr}>'.encode("ascii")
+        except UnicodeEncodeError:
+            enc = _EmailHeader(disp, "utf-8").encode(maxlinelen=998)
+            return f"From: {enc} <{addr}>".encode("ascii")
+    return f"From: <{addr}>".encode("ascii")
+
+
+def transform_outbound_raw_message(raw_bytes, mail_from="", rcpts=None, cfg=None):
+    """Surgically rewrite top-level headers & envelope sender BEFORE Rspamd DKIM signing,
+    without modifying a single byte of the MIME body or attachments."""
+    cfg = cfg or deliverability_config()
+    rcpts = [str(r or "").strip().lower() for r in (rcpts or []) if str(r or "").strip()]
+    sep = b"\r\n\r\n"
+    line_end = b"\r\n"
+    idx = raw_bytes.find(b"\r\n\r\n")
+    if idx < 0:
+        idx = raw_bytes.find(b"\n\n")
+        sep = b"\n\n"
+        line_end = b"\n"
+    if idx < 0:
+        return raw_bytes, mail_from, {"otp_rewritten": False, "reply_to_preserved": False}
+
+    hdr_bytes = raw_bytes[:idx]
+    body_bytes = raw_bytes[idx + len(sep):]
+
+    parsed_hdr = _BytesHeaderParser().parsebytes(hdr_bytes)
+    if parsed_hdr.get("X-Mail-Guard-Processed"):
+        return raw_bytes, mail_from, {"otp_rewritten": False, "reply_to_preserved": False}
+
+    subject = decode_value(parsed_hdr.get("Subject", ""))
+    raw_from = parsed_hdr.get("From", "")
+    disp_raw, hdr_from_addr = email.utils.parseaddr(str(raw_from or ""))
+    disp_name = decode_value(disp_raw).strip() if disp_raw else ""
+    hdr_from_addr = str(hdr_from_addr or "").strip().lower()
+    orig_sender = hdr_from_addr or str(mail_from or "").strip().lower()
+    orig_domain = orig_sender.rsplit("@", 1)[-1] if "@" in orig_sender else ""
+    local_domains = _local_hosted_domains()
+
+    existing_reply_to_raw = parsed_hdr.get("Reply-To", "")
+    _, existing_reply_addr = email.utils.parseaddr(str(existing_reply_to_raw or ""))
+    existing_reply_addr = str(existing_reply_addr or "").strip().lower()
+
+    new_mail_from = str(mail_from or orig_sender).strip().lower()
+    new_hdr_sender = orig_sender
+    otp_rewritten = False
+    add_reply_to = ""
+    add_orig_reply_to = ""
+
+    # 1. Smart OTP / Registration / Password-Reset Sender Rewrite (*@example.com -> auth@example.com)
+    otp_target = str(cfg.get("otp_sender_email") or "").strip().lower()
+    otp_src_doms = {d.lower() for d in (cfg.get("otp_source_domains") or [])}
+    if (
+        cfg.get("otp_rewrite_enabled", True)
+        and otp_target
+        and EMAIL_RE.fullmatch(otp_target)
+        and orig_domain in otp_src_doms
+        and orig_sender != otp_target
+        and is_otp_or_auth_subject(subject, cfg)
+    ):
+        new_mail_from = otp_target
+        new_hdr_sender = otp_target
+        otp_rewritten = True
+        if not existing_reply_addr and EMAIL_RE.fullmatch(orig_sender):
+            add_reply_to = f"<{orig_sender}>"
+
+    # 2. External SMTP Relay (e.g. Resend -> Outlook) Reply-To Preservation
+    relay_enabled = bool(cfg.get("relay_enabled") and cfg.get("relay_host"))
+    relay_from = str(cfg.get("relay_from") or "").strip().lower()
+    if relay_enabled and relay_from and cfg.get("relay_preserve_reply_to", True):
+        relay_doms = {d.lower() for d in (cfg.get("relay_domains") or [])}
+        goes_to_relay = cfg.get("relay_mode") == "all" or any(
+            ("@" in r and r.rsplit("@", 1)[-1] in relay_doms) for r in rcpts
+        )
+        # Also prepare X-Orig-Reply-To if relay_as_fallback is active, in case a 4xx triggers fallback to extrelay!
+        fallback_possible = bool(cfg.get("relay_as_fallback", True))
+        if (goes_to_relay or fallback_possible) and orig_domain in local_domains and orig_sender != relay_from:
+            preferred_reply = existing_reply_addr if EMAIL_RE.fullmatch(existing_reply_addr) else orig_sender
+            if EMAIL_RE.fullmatch(preferred_reply) and preferred_reply != relay_from:
+                add_orig_reply_to = f"<{preferred_reply}>"
+
+    # 3. Pre-DKIM @swift.generated Message-ID normalization
+    rewrite_swift = bool(cfg.get("rewrite_swift_msgid", True))
+    swift_dom = (new_hdr_sender.rsplit("@", 1)[-1] if "@" in new_hdr_sender else "") or str(cfg.get("swift_msgid_domain") or "example.com")
+
+    raw_lines = hdr_bytes.split(line_end)
+    logical_headers = []
+    for rl in raw_lines:
+        if rl[:1] in (b" ", b"\t") and logical_headers:
+            logical_headers[-1] += line_end + rl
+        else:
+            logical_headers.append(rl)
+
+    out_headers = []
+    replaced_from = False
+    for hline in logical_headers:
+        hname = hline.split(b":", 1)[0].strip().lower() if b":" in hline else b""
+        if otp_rewritten and hname == b"from" and not replaced_from:
+            out_headers.append(_format_rfc5322_from_header(disp_name, new_hdr_sender))
+            replaced_from = True
+        elif rewrite_swift and hname == b"message-id" and b"@swift.generated>" in hline.lower():
+            patched_mid = re.sub(
+                rb"<([^@>\s]+)@swift\.generated>",
+                lambda m: b"<" + m.group(1) + b"@" + swift_dom.encode("ascii", "ignore") + b">",
+                hline,
+                flags=re.I,
+            )
+            out_headers.append(patched_mid)
+        else:
+            out_headers.append(hline)
+
+    if add_reply_to and not existing_reply_addr:
+        out_headers.append(f"Reply-To: {add_reply_to}".encode("ascii"))
+    if add_orig_reply_to:
+        out_headers.append(f"X-Orig-Reply-To: {add_orig_reply_to}".encode("ascii"))
+    out_headers.append(b"X-Mail-Guard-Processed: 1")
+
+    rebuilt = line_end.join(out_headers) + sep + body_bytes
+    return rebuilt, new_mail_from, {
+        "otp_rewritten": otp_rewritten,
+        "new_sender": new_hdr_sender,
+        "orig_sender": orig_sender,
+        "reply_to_preserved": bool(add_reply_to or add_orig_reply_to),
+    }
+
+
+def _smtp_container_ip(force_refresh=False):
+    now = time.monotonic()
+    if not force_refresh and _SMTP_CONTAINER_IP_CACHE["ip"] and (now - _SMTP_CONTAINER_IP_CACHE["ts"] < 60.0):
+        return _SMTP_CONTAINER_IP_CACHE["ip"]
+    try:
+        proc = subprocess.run(
+            ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "mailu-smtp-1"],
+            capture_output=True, text=True, timeout=4,
+        )
+        ip = (proc.stdout or "").strip()
+        if ip and _is_valid_ip(ip):
+            _SMTP_CONTAINER_IP_CACHE["ip"] = ip
+            _SMTP_CONTAINER_IP_CACHE["ts"] = now
+            return ip
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return _SMTP_CONTAINER_IP_CACHE["ip"] or "127.0.0.1"
+
+
+def reinject_to_postfix_10026(raw_bytes, mail_from, rcpts):
+    last_exc = None
+    for force in (False, True):
+        smtp_ip = _smtp_container_ip(force_refresh=force)
+        try:
+            with smtplib.SMTP(smtp_ip, 10026, timeout=25) as client:
+                client.ehlo("mail-control-guard.local")
+                mail_opts = ["BODY=8BITMIME"] if client.has_extn("8bitmime") else []
+                code, resp = client.mail(mail_from or "", mail_opts)
+                if code >= 400:
+                    raise smtplib.SMTPSenderRefused(code, resp, mail_from)
+                accepted = 0
+                for rcpt in rcpts:
+                    rcode, rresp = client.rcpt(rcpt)
+                    if rcode < 400:
+                        accepted += 1
+                    elif len(rcpts) == 1:
+                        raise smtplib.SMTPRecipientsRefused({rcpt: (rcode, rresp)})
+                if not accepted:
+                    raise smtplib.SMTPDataError(451, b"No recipients accepted on 10026")
+                dcode, dresp = client.data(raw_bytes)
+                if dcode >= 400:
+                    raise smtplib.SMTPDataError(dcode, dresp)
+                return dresp.decode("utf-8", "replace") if isinstance(dresp, bytes) else str(dresp)
+        except (OSError, smtplib.SMTPException) as exc:
+            last_exc = exc
+            continue
+    raise last_exc or RuntimeError("Unable to connect to mailu-smtp-1:10026")
+
+
+class _OutboundGuardSMTPHandler(socketserver.StreamRequestHandler):
+    """Pre-DKIM Postfix content_filter listener on 172.20.0.1:18083.
+    Rewrites *@example.com OTP/registration/password-reset senders to auth@example.com,
+    preserves Reply-To across external relays, and re-injects into mailu-smtp-1:10026 for DKIM signing."""
+
+    ADDR_IN_BRACKETS_RE = re.compile(r"<([^<>]*)>")
+
+    @classmethod
+    def _parse_smtp_addr(cls, raw_arg):
+        m = cls.ADDR_IN_BRACKETS_RE.search(raw_arg)
+        if m:
+            return m.group(1).strip().lower()
+        tok = raw_arg.strip().split()[0] if raw_arg.strip() else ""
+        return tok.strip("<>").lower()
+
+    def handle(self):
+        self.connection.settimeout(45)
+        self.wfile.write(b"220 mail-control-guard ESMTP\r\n")
+        self.wfile.flush()
+        mail_from = ""
+        rcpts = []
+        while True:
+            raw = self.rfile.readline(65536)
+            if not raw:
+                break
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            upper = line.upper()
+            if upper.startswith("EHLO"):
+                self.wfile.write(
+                    b"250-mail-control-guard\r\n"
+                    b"250-SIZE 209715200\r\n"
+                    b"250-8BITMIME\r\n"
+                    b"250-SMTPUTF8\r\n"
+                    b"250 PIPELINING\r\n"
+                )
+            elif upper.startswith("HELO"):
+                self.wfile.write(b"250 mail-control-guard\r\n")
+            elif upper.startswith("XFORWARD"):
+                self.wfile.write(b"250 2.0.0 Ok\r\n")
+            elif upper.startswith("MAIL FROM:"):
+                mail_from = self._parse_smtp_addr(line.split(":", 1)[1])
+                rcpts = []
+                self.wfile.write(b"250 2.1.0 Ok\r\n")
+            elif upper.startswith("RCPT TO:"):
+                rcpt = self._parse_smtp_addr(line.split(":", 1)[1])
+                if rcpt:
+                    rcpts.append(rcpt)
+                self.wfile.write(b"250 2.1.5 Ok\r\n")
+            elif upper == "DATA":
+                self.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                self.wfile.flush()
+                buf = bytearray()
+                while True:
+                    dline = self.rfile.readline(1048576)
+                    if not dline:
+                        break
+                    if dline in {b".\r\n", b".\n"}:
+                        break
+                    if dline.startswith(b".."):
+                        dline = dline[1:]
+                    if len(buf) < MAX_REQUEST:
+                        buf.extend(dline)
+                try:
+                    patched_bytes, patched_from, meta = transform_outbound_raw_message(
+                        bytes(buf), mail_from=mail_from, rcpts=rcpts
+                    )
+                    reinject_to_postfix_10026(patched_bytes, patched_from, rcpts)
+                    if meta.get("otp_rewritten"):
+                        logging.info(
+                            "Smart OTP sender rewrite: %s -> %s (rcpts=%s)",
+                            meta.get("orig_sender"), meta.get("new_sender"), ",".join(rcpts[:3]),
+                        )
+                    self.wfile.write(b"250 2.0.0 Queued for DKIM signing and delivery\r\n")
+                except smtplib.SMTPRecipientsRefused as exc:
+                    logging.warning("Reinject 10026 recipient refused: %s", exc)
+                    self.wfile.write(b"550 5.1.1 Recipient rejected\r\n")
+                except Exception:
+                    logging.exception("OutboundGuardSMTPHandler temporary error; deferring in Postfix")
+                    self.wfile.write(b"451 4.3.0 Temporary guard error, try again later\r\n")
+                mail_from = ""
+                rcpts = []
+            elif upper == "RSET":
+                mail_from = ""
+                rcpts = []
+                self.wfile.write(b"250 2.0.0 Ok\r\n")
+            elif upper == "NOOP":
+                self.wfile.write(b"250 2.0.0 Ok\r\n")
+            elif upper == "QUIT":
+                self.wfile.write(b"221 2.0.0 Bye\r\n")
+                self.wfile.flush()
+                break
+            else:
+                self.wfile.write(b"502 5.5.2 Command not recognized\r\n")
+            self.wfile.flush()
+
+
+def start_outbound_guard_smtp_server():
+    class _GuardTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = _GuardTCPServer((CONFIG.bind, CONFIG.guard_smtp_port), _OutboundGuardSMTPHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True, name="mail-outbound-guard-smtp").start()
+    return srv
+
+
+# --- Suppression List Management ---
 def list_suppressed_recipients(query="", limit=500):
     SENT_INDEX._ensure_ready()
     q = str(query or "").strip().lower()
@@ -4848,7 +5269,7 @@ def add_suppressed_recipient(email_addr, reason="", source="manual", sync_postfi
     norm = str(email_addr or "").strip().lower()
     if not EMAIL_RE.fullmatch(norm):
         raise ValueError(f"邮箱地址无效：{email_addr}")
-    local_domains = {d["name"].lower() for d in list_domains()}
+    local_domains = _local_hosted_domains()
     if norm.rsplit("@", 1)[-1] in local_domains and source == "auto_bounce":
         return False
     now = time.time()
@@ -4908,7 +5329,7 @@ def _write_suppressed_pcre_file(cfg=None):
         return
     lines = ["# Managed by Mail Control Deliverability Guard"]
     if cfg.get("auto_suppress_bounces", True):
-        local_domains = {d["name"].lower() for d in list_domains()}
+        local_domains = _local_hosted_domains()
         SENT_INDEX._ensure_ready()
         db = SENT_INDEX._connect()
         try:
@@ -4949,10 +5370,24 @@ def apply_deliverability_config(cfg=None, live_apply=True):
         pdir = CONFIG.postfix_overrides_dir
         if not pdir.is_dir():
             return cfg
-        local_domains = {d["name"].lower() for d in list_domains()}
+        local_domains = _local_hosted_domains()
+
+        # Provision auth@example.com (OTP dedicated sender) & dmarc@example.com (DMARC report receiver) aliases automatically
+        otp_sender = str(cfg.get("otp_sender_email") or "auth@example.com").strip().lower()
+        if cfg.get("otp_rewrite_enabled", True) and EMAIL_RE.fullmatch(otp_sender):
+            otp_dom = otp_sender.rsplit("@", 1)[-1]
+            dest = f"support@{otp_dom}" if f"support@{otp_dom}" in mailboxes() else "admin@example.com"
+            _ensure_mailu_alias(otp_sender, dest, comment="验证码与账号安全专用发件地址")
+        rua_addr = str(cfg.get("dmarc_rua_email") or "dmarc@example.com").strip().lower()
+        if EMAIL_RE.fullmatch(rua_addr):
+            _ensure_mailu_alias(rua_addr, "admin@example.com", comment="DMARC 聚合报表接收地址")
 
         # 1. Header cleanup map (outbound smtp_header_checks: DKIM-safe)
-        cleanup_lines = ["# Managed by Mail Control Deliverability Guard"]
+        cleanup_lines = [
+            "# Managed by Mail Control Deliverability Guard",
+            r"/^\s*X-Orig-Reply-To:/i IGNORE",
+            r"/^\s*X-Mail-Guard-Processed:/i IGNORE",
+        ]
         if cfg.get("strip_internal_headers", True):
             cleanup_lines.extend([
                 r"/^\s*X-Spamd-Bar:/i IGNORE",
@@ -4962,7 +5397,6 @@ def apply_deliverability_config(cfg=None, live_apply=True):
         _atomic_write_text(pdir / "smtp-header-cleanup.pcre", "\n".join(cleanup_lines) + "\n", 0o644)
 
         # 1b. Pre-DKIM cleanup/outclean @swift.generated Message-ID rewrite
-        # Runs in Postfix cleanup BEFORE smtpd_milters (Rspamd DKIM signing), keeping DKIM=PASS!
         rewrite_swift = bool(cfg.get("rewrite_swift_msgid", True))
         swift_dom = str(cfg.get("swift_msgid_domain") or "example.com").strip().lower() or "example.com"
         swift_rule = rf"/^Message-ID:\s*<([^@>\s]+)@swift\.generated>/i REPLACE Message-ID: <$1@{swift_dom}>"
@@ -4979,33 +5413,25 @@ def apply_deliverability_config(cfg=None, live_apply=True):
         if rewrite_swift:
             outclean_lines.append(swift_rule)
         _atomic_write_text(pdir / "outclean-combined.pcre", "\n".join(outclean_lines) + "\n", 0o644)
-        outclean_master_line = (
-            "outclean/unix = outclean unix n - n - 0 cleanup "
-            "-o header_checks=pcre:/overrides/outclean-combined.pcre -o nested_header_checks="
+
+        # Keep archive transport isolated from SASL and fallback relay
+        _atomic_write_text(
+            pdir / "sent-transport.pcre",
+            "/^archive@sent-archive\\.local$/ archiver:[172.20.0.1]:18082\n",
+            0o644,
         )
 
-        # 1c. Dedicated external SMTP relay transport (supports BOTH 465 SSL wrappermode & 587 STARTTLS,
-        # plus optional relay_from sender rewrite & pre-relay DKIM strip so Resend/SES signs cleanly)
+        # 1c. Dedicated external SMTP relay transport (465 SSL / 587 STARTTLS + Reply-To preservation)
         relay_enabled = bool(cfg.get("relay_enabled") and cfg.get("relay_host"))
         relay_port = int(cfg.get("relay_port") or 587)
         relay_from = str(cfg.get("relay_from") or "").strip().lower()
         relay_target = f"[{cfg['relay_host']}]:{relay_port}" if relay_enabled else ""
+        preserve_reply_to = bool(cfg.get("relay_preserve_reply_to", True))
+        use_fallback = bool(relay_enabled and cfg.get("relay_as_fallback", True) and cfg.get("relay_mode") != "all")
 
         ext_sender_lines = ["# Managed by Mail Control Deliverability Guard (extrelay local-sender-only rewrite)"]
         if relay_enabled and relay_from and EMAIL_RE.fullmatch(relay_from):
-            # CRITICAL: smtp_generic_maps rewrites both sender AND recipient addresses.
-            # NEVER use /.+@.+/ here! Only rewrite hosted local sender domains so external
-            # recipients (outlook.com, hotmail.com, etc.) are NEVER touched.
             rewrite_domains = set(local_domains)
-            if not rewrite_domains:
-                env_file = Path("/opt/mailu/mailu.env")
-                if env_file.is_file():
-                    for eline in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                        if eline.startswith("DOMAIN="):
-                            ed = eline.split("=", 1)[1].strip().lower()
-                            if ed:
-                                rewrite_domains.add(ed)
-            # Never rewrite the relay_from domain itself
             rf_dom = relay_from.rsplit("@", 1)[-1].lower()
             rewrite_domains.discard(rf_dom)
             if rewrite_domains:
@@ -5013,7 +5439,10 @@ def apply_deliverability_config(cfg=None, live_apply=True):
                 ext_sender_lines.append(f"/@(?:{dom_alt})$/i {relay_from}")
         _atomic_write_text(pdir / "extrelay-sender.pcre", "\n".join(ext_sender_lines) + "\n", 0o644)
 
-        ext_hdr_lines = ["# Managed by Mail Control Deliverability Guard (extrelay header cleanup)"]
+        ext_hdr_lines = [
+            "# Managed by Mail Control Deliverability Guard (extrelay header cleanup & Reply-To restore)",
+            r"/^\s*X-Mail-Guard-Processed:/i IGNORE",
+        ]
         if cfg.get("strip_internal_headers", True):
             ext_hdr_lines.extend([
                 r"/^\s*X-Spamd-Bar:/i IGNORE",
@@ -5021,22 +5450,107 @@ def apply_deliverability_config(cfg=None, live_apply=True):
                 r"/^\s*X-Mail-Control:\s*admin-api\s*$/i IGNORE",
             ])
         if relay_enabled and relay_from:
-            # Strip Mailu's original DKIM-Signature when rewriting From: to relay_from so Resend/SES signs cleanly
             ext_hdr_lines.append(r"/^\s*DKIM-Signature:/i IGNORE")
+            if preserve_reply_to and EMAIL_RE.fullmatch(relay_from):
+                rf_esc = re.escape(relay_from).replace("/", r"\/")
+                ext_hdr_lines.append(rf"/^\s*Reply-To:.*{rf_esc}/i IGNORE")
+                ext_hdr_lines.append(r"/^\s*X-Orig-Reply-To:\s*(.+)$/i REPLACE Reply-To: $1")
+            else:
+                ext_hdr_lines.append(r"/^\s*X-Orig-Reply-To:/i IGNORE")
+        else:
+            ext_hdr_lines.append(r"/^\s*X-Orig-Reply-To:/i IGNORE")
         _atomic_write_text(pdir / "extrelay-header-cleanup.pcre", "\n".join(ext_hdr_lines) + "\n", 0o644)
+
+        # Build postfix.master custom service definitions
+        use_guard = bool(
+            cfg.get("otp_rewrite_enabled", True)
+            or (relay_enabled and relay_from and preserve_reply_to)
+        )
+        master_lines = []
+        if use_guard:
+            master_lines.append(
+                "10025/inet = 10025 inet n - n - - smtpd "
+                "-o smtpd_sasl_auth_enable=yes "
+                "-o smtpd_discard_ehlo_keywords=pipelining,silent-discard "
+                "-o smtpd_client_restrictions=$check_ratelimit,reject_unlisted_sender,reject_authenticated_sender_login_mismatch,permit "
+                "-o smtpd_reject_unlisted_recipient=no "
+                "-o cleanup_service_name=outclean "
+                "-o smtpd_milters= "
+                "-o receive_override_options=no_address_mappings "
+                f"-o content_filter=mailguard:[172.20.0.1]:{CONFIG.guard_smtp_port}"
+            )
+        else:
+            master_lines.append(
+                "10025/inet = 10025 inet n - n - - smtpd "
+                "-o smtpd_sasl_auth_enable=yes "
+                "-o smtpd_discard_ehlo_keywords=pipelining,silent-discard "
+                "-o smtpd_client_restrictions=$check_ratelimit,reject_unlisted_sender,reject_authenticated_sender_login_mismatch,permit "
+                "-o smtpd_reject_unlisted_recipient=no "
+                "-o cleanup_service_name=outclean"
+            )
+
+        master_lines.extend([
+            "outclean/unix = outclean unix n - n - 0 cleanup "
+            "-o header_checks=pcre:/overrides/outclean-combined.pcre -o nested_header_checks=",
+            "mailguard/unix = mailguard unix - - n - 10 smtp "
+            "-o syslog_name=postfix-guard "
+            "-o disable_mime_output_conversion=yes "
+            "-o smtp_generic_maps= "
+            "-o smtp_header_checks= "
+            "-o smtp_sasl_auth_enable=no "
+            "-o smtp_tls_security_level=none "
+            "-o smtp_fallback_relay=",
+            "10026/inet = 10026 inet n - n - - smtpd "
+            "-o syslog_name=postfix-reinject "
+            "-o mynetworks=127.0.0.1/32,172.20.0.0/16 "
+            "-o smtpd_client_restrictions=permit_mynetworks,reject "
+            "-o smtpd_helo_restrictions= "
+            "-o smtpd_sender_restrictions= "
+            "-o smtpd_relay_restrictions=permit_mynetworks,reject "
+            "-o smtpd_recipient_restrictions=permit_mynetworks,reject "
+            "-o smtpd_sasl_auth_enable=no "
+            "-o cleanup_service_name=outclean "
+            "-o content_filter= "
+            "-o smtpd_milters=inet:antispam:11332",
+            "archiver/unix = archiver unix - - n - 4 smtp "
+            "-o syslog_name=postfix-archive "
+            "-o smtp_tls_security_level=none "
+            "-o smtp_sasl_auth_enable=no "
+            "-o smtp_generic_maps= "
+            "-o smtp_header_checks= "
+            "-o smtp_fallback_relay=",
+        ])
 
         extrelay_opts = [
             "-o syslog_name=postfix-extrelay",
             "-o smtp_tls_security_level=encrypt",
             "-o smtp_tls_wrappermode=" + ("yes" if relay_port == 465 else "no"),
             "-o smtp_header_checks=pcre:/overrides/extrelay-header-cleanup.pcre",
+            "-o smtp_fallback_relay=",
         ]
         if relay_enabled and relay_from:
             extrelay_opts.append("-o smtp_generic_maps=pcre:/overrides/extrelay-sender.pcre")
         else:
             extrelay_opts.append("-o smtp_generic_maps=")
-        extrelay_master_line = "extrelay/unix = extrelay unix - - n - - smtp " + " ".join(extrelay_opts)
-        _atomic_write_text(pdir / "postfix.master", outclean_master_line + "\n" + extrelay_master_line + "\n", 0o644)
+        master_lines.append("extrelay/unix = extrelay unix - - n - - smtp " + " ".join(extrelay_opts))
+
+        if use_fallback:
+            master_lines.append(
+                "10027/inet = 10027 inet n - n - - smtpd "
+                "-o syslog_name=postfix-fallback "
+                "-o mynetworks=127.0.0.1/32,172.20.0.0/16 "
+                "-o smtpd_client_restrictions=permit_mynetworks,reject "
+                "-o smtpd_helo_restrictions= "
+                "-o smtpd_sender_restrictions= "
+                "-o smtpd_relay_restrictions=permit_mynetworks,reject "
+                "-o smtpd_recipient_restrictions=permit_mynetworks,reject "
+                "-o smtpd_sasl_auth_enable=no "
+                "-o smtpd_milters= "
+                "-o receive_override_options=no_address_mappings "
+                f"-o content_filter=extrelay:{relay_target}"
+            )
+
+        _atomic_write_text(pdir / "postfix.master", "\n".join(master_lines) + "\n", 0o644)
 
         # 2. Suppressed recipients map
         _write_suppressed_pcre_file(cfg)
@@ -5086,9 +5600,10 @@ def apply_deliverability_config(cfg=None, live_apply=True):
         msg_limit = max(msg_limit, 209715200)
         inet_proto = "ipv4" if cfg.get("ipv4_only", True) else "all"
         addr_pref = "ipv4" if cfg.get("ipv4_only", True) else "any"
-        header_checks_val = "pcre:/overrides/smtp-header-cleanup.pcre" if cfg.get("strip_internal_headers", True) else ""
+        header_checks_val = "pcre:/overrides/smtp-header-cleanup.pcre"
         inbound_header_checks = "pcre:/overrides/swift-msgid.pcre" if rewrite_swift else ""
         default_transport_val = f"extrelay:{relay_target}" if (relay_enabled and cfg.get("relay_mode") == "all") else "smtp"
+        fallback_val = "[127.0.0.1]:10027" if use_fallback else ""
 
         cf_pairs = [
             ("virtual_alias_maps", "socketmap:unix:/overrides/mailu-domain-copy.sock:domaincopy, socketmap:unix:/tmp/podop.socket:alias"),
@@ -5099,6 +5614,7 @@ def apply_deliverability_config(cfg=None, live_apply=True):
             ("smtp_address_preference", addr_pref),
             ("header_checks", inbound_header_checks),
             ("smtp_header_checks", header_checks_val),
+            ("smtp_fallback_relay", fallback_val),
             ("turtle_destination_concurrency_limit", str(int(cfg.get("turtle_concurrency", 1)))),
             ("turtle_destination_rate_delay", f"{int(cfg.get('turtle_rate_delay_sec', 12))}s"),
             ("turtle_destination_recipient_limit", "1"),
@@ -5125,7 +5641,7 @@ def apply_deliverability_config(cfg=None, live_apply=True):
         _atomic_write_text(pdir / "postfix.cf", cf_text, 0o644)
 
         if live_apply:
-            _apply_postfix_live(cf_pairs, use_sasl, inet_proto, [outclean_master_line, extrelay_master_line])
+            _apply_postfix_live(cf_pairs, use_sasl, inet_proto, master_lines)
         return cfg
 
 
@@ -5165,8 +5681,8 @@ def _apply_postfix_live(cf_pairs, use_sasl, desired_inet_proto, master_lines=Non
         )
 
     if cur_proto and cur_proto != desired_inet_proto:
-        # Changing inet_protocols requires master socket rebind via container restart
         subprocess.run(["docker", "restart", "mailu-smtp-1"], capture_output=True, timeout=30)
+        _SMTP_CONTAINER_IP_CACHE["ts"] = 0.0
     else:
         subprocess.run(["docker", "exec", "mailu-smtp-1", "postfix", "reload"], capture_output=True, timeout=15)
 
@@ -5236,6 +5752,501 @@ def test_external_relay(payload):
     }
 
 
+# --- DMARC Aggregate Report (RUA) Parser & Analytics ---
+def _ensure_dmarc_schema(db):
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS dmarc_parsed_files (
+            file_key TEXT PRIMARY KEY,
+            mtime REAL NOT NULL DEFAULT 0,
+            parsed_at REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS dmarc_reports (
+            report_uid TEXT PRIMARY KEY,
+            org_name TEXT NOT NULL DEFAULT '',
+            org_email TEXT NOT NULL DEFAULT '',
+            report_id TEXT NOT NULL DEFAULT '',
+            domain TEXT NOT NULL DEFAULT '',
+            date_begin INTEGER NOT NULL DEFAULT 0,
+            date_end INTEGER NOT NULL DEFAULT 0,
+            policy_p TEXT NOT NULL DEFAULT '',
+            policy_adkim TEXT NOT NULL DEFAULT '',
+            policy_aspf TEXT NOT NULL DEFAULT '',
+            total_count INTEGER NOT NULL DEFAULT 0,
+            pass_count INTEGER NOT NULL DEFAULT 0,
+            dkim_pass_count INTEGER NOT NULL DEFAULT 0,
+            spf_pass_count INTEGER NOT NULL DEFAULT 0,
+            quarantine_count INTEGER NOT NULL DEFAULT 0,
+            reject_count INTEGER NOT NULL DEFAULT 0,
+            received_at REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS dmarc_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            report_uid TEXT NOT NULL,
+            domain TEXT NOT NULL DEFAULT '',
+            org_name TEXT NOT NULL DEFAULT '',
+            date_end INTEGER NOT NULL DEFAULT 0,
+            source_ip TEXT NOT NULL DEFAULT '',
+            msg_count INTEGER NOT NULL DEFAULT 0,
+            disposition TEXT NOT NULL DEFAULT 'none',
+            dkim_eval TEXT NOT NULL DEFAULT '',
+            spf_eval TEXT NOT NULL DEFAULT '',
+            header_from TEXT NOT NULL DEFAULT '',
+            envelope_from TEXT NOT NULL DEFAULT '',
+            dkim_domain TEXT NOT NULL DEFAULT '',
+            spf_domain TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_dmarc_reports_end ON dmarc_reports(date_end DESC);
+        CREATE INDEX IF NOT EXISTS idx_dmarc_records_end ON dmarc_records(date_end DESC);
+        CREATE INDEX IF NOT EXISTS idx_dmarc_records_uid ON dmarc_records(report_uid);
+        """
+    )
+
+
+def _xml_strip_ns(elem):
+    for el in elem.iter():
+        if isinstance(el.tag, str) and "}" in el.tag:
+            el.tag = el.tag.split("}", 1)[1]
+    return elem
+
+
+def _xml_text(parent, path, default=""):
+    if parent is None:
+        return default
+    node = parent.find(path)
+    if node is None or node.text is None:
+        return default
+    return node.text.strip()
+
+
+def _parse_dmarc_xml_bytes(xml_bytes, received_at=0.0):
+    if not xml_bytes or len(xml_bytes) > 12 * 1024 * 1024:
+        return None
+    root = _xml_strip_ns(_ET.fromstring(xml_bytes))
+    if root.tag.lower() != "feedback":
+        return None
+    meta = root.find("report_metadata")
+    pol = root.find("policy_published")
+    org_name = _xml_text(meta, "org_name") or "Unknown"
+    org_email = _xml_text(meta, "email")
+    report_id = _xml_text(meta, "report_id")
+    domain = _xml_text(pol, "domain").lower()
+    if not domain or not report_id:
+        return None
+    try:
+        date_begin = int(float(_xml_text(meta, "date_range/begin", "0") or 0))
+    except ValueError:
+        date_begin = 0
+    try:
+        date_end = int(float(_xml_text(meta, "date_range/end", "0") or 0))
+    except ValueError:
+        date_end = int(received_at or time.time())
+    if not date_end:
+        date_end = int(received_at or time.time())
+
+    policy_p = _xml_text(pol, "p").lower()
+    policy_adkim = _xml_text(pol, "adkim").lower()
+    policy_aspf = _xml_text(pol, "aspf").lower()
+    report_uid = f"{org_name.lower()}|{domain}|{report_id}"
+
+    records = []
+    total_cnt = pass_cnt = dkim_pass_cnt = spf_pass_cnt = quar_cnt = rej_cnt = 0
+
+    for rec in root.findall("record"):
+        row = rec.find("row")
+        pe = row.find("policy_evaluated") if row is not None else None
+        ident = rec.find("identifiers")
+        auth = rec.find("auth_results")
+        source_ip = _xml_text(row, "source_ip")
+        try:
+            cnt = max(0, int(_xml_text(row, "count", "1") or 1))
+        except ValueError:
+            cnt = 1
+        disp = _xml_text(pe, "disposition", "none").lower()
+        dkim_ev = _xml_text(pe, "dkim", "fail").lower()
+        spf_ev = _xml_text(pe, "spf", "fail").lower()
+        header_from = _xml_text(ident, "header_from", domain).lower()
+        env_from = _xml_text(ident, "envelope_from", "").lower()
+        dkim_dom = _xml_text(auth, "dkim/domain", "").lower()
+        spf_dom = _xml_text(auth, "spf/domain", "").lower()
+
+        total_cnt += cnt
+        if dkim_ev == "pass":
+            dkim_pass_cnt += cnt
+        if spf_ev == "pass":
+            spf_pass_cnt += cnt
+        if dkim_ev == "pass" or spf_ev == "pass":
+            pass_cnt += cnt
+        if disp == "quarantine":
+            quar_cnt += cnt
+        elif disp == "reject":
+            rej_cnt += cnt
+
+        records.append({
+            "source_ip": source_ip,
+            "msg_count": cnt,
+            "disposition": disp,
+            "dkim_eval": dkim_ev,
+            "spf_eval": spf_ev,
+            "header_from": header_from,
+            "envelope_from": env_from,
+            "dkim_domain": dkim_dom,
+            "spf_domain": spf_dom,
+        })
+
+    return {
+        "report_uid": report_uid,
+        "org_name": org_name,
+        "org_email": org_email,
+        "report_id": report_id,
+        "domain": domain,
+        "date_begin": date_begin,
+        "date_end": date_end,
+        "policy_p": policy_p,
+        "policy_adkim": policy_adkim,
+        "policy_aspf": policy_aspf,
+        "total_count": total_cnt,
+        "pass_count": pass_cnt,
+        "dkim_pass_count": dkim_pass_cnt,
+        "spf_pass_count": spf_pass_cnt,
+        "quarantine_count": quar_cnt,
+        "reject_count": rej_cnt,
+        "received_at": float(received_at or date_end),
+        "records": records,
+    }
+
+
+def _extract_dmarc_xml_blobs_from_eml(fpath):
+    blobs = []
+    try:
+        raw = fpath.read_bytes()
+        if len(raw) > 25 * 1024 * 1024:
+            return blobs
+        msg = email.message_from_bytes(raw)
+        for part in msg.walk():
+            fn = str(part.get_filename() or "").strip().lower()
+            ctype = str(part.get_content_type() or "").lower()
+            is_cand = (
+                fn.endswith((".xml", ".xml.gz", ".gz", ".zip"))
+                or ctype in {"application/gzip", "application/x-gzip", "application/zip", "text/xml", "application/xml"}
+            )
+            if not is_cand:
+                continue
+            payload = part.get_payload(decode=True)
+            if not payload or len(payload) > 12 * 1024 * 1024:
+                continue
+            if fn.endswith((".xml.gz", ".gz")) or ctype in {"application/gzip", "application/x-gzip"} or payload[:2] == b"\x1f\x8b":
+                try:
+                    blobs.append(_gzip.decompress(payload)[:12 * 1024 * 1024])
+                except OSError:
+                    pass
+            elif fn.endswith(".zip") or ctype == "application/zip" or payload[:4] == b"PK\x03\x04":
+                try:
+                    with _zipfile.ZipFile(io.BytesIO(payload)) as zf:
+                        for zinfo in zf.infolist()[:10]:
+                            if zinfo.file_size <= 12 * 1024 * 1024 and zinfo.filename.lower().endswith(".xml"):
+                                blobs.append(zf.read(zinfo.filename))
+                except (_zipfile.BadZipFile, OSError):
+                    pass
+            elif fn.endswith(".xml") or b"<feedback" in payload[:1024]:
+                blobs.append(payload)
+    except Exception:
+        pass
+    return blobs
+
+
+def sync_dmarc_reports(force=False):
+    global _LAST_DMARC_SYNC
+    now = time.monotonic()
+    if not force and (now - _LAST_DMARC_SYNC < 45.0):
+        return 0
+    with _DMARC_SYNC_LOCK:
+        now = time.monotonic()
+        if not force and (now - _LAST_DMARC_SYNC < 45.0):
+            return 0
+        SENT_INDEX._ensure_ready()
+        with SENT_INDEX._lock:
+            db = SENT_INDEX._connect()
+            try:
+                _ensure_dmarc_schema(db)
+                known = dict(db.execute("SELECT file_key, mtime FROM dmarc_parsed_files").fetchall())
+            finally:
+                db.close()
+
+        candidate_files = []
+        seen_paths = set()
+        cfg = deliverability_config()
+        scan_boxes = {"admin@example.com", str(cfg.get("dmarc_rua_email") or "dmarc@example.com").lower()}
+        for d in _local_hosted_domains():
+            scan_boxes.add(f"admin@{d}")
+            scan_boxes.add(f"dmarc@{d}")
+            scan_boxes.add(f"postmaster@{d}")
+
+        if CONFIG.mail_root.is_dir():
+            for box in sorted(scan_boxes):
+                bdir = CONFIG.mail_root / box
+                if not bdir.is_dir():
+                    continue
+                for p in bdir.rglob("*"):
+                    if p.is_file() and p.parent.name in {"cur", "new"}:
+                        try:
+                            rel = str(p.relative_to(CONFIG.mail_root))
+                        except ValueError:
+                            continue
+                        if rel not in seen_paths:
+                            seen_paths.add(rel)
+                            candidate_files.append((rel, p))
+
+        # Also check global mail_index.db for any DMARC report landed in other mailboxes
+        if CONFIG.index_db_path.is_file():
+            try:
+                idb = sqlite3.connect(CONFIG.index_db_path, timeout=3)
+                try:
+                    rows = idb.execute(
+                        "SELECT mailbox, relpath FROM messages "
+                        "WHERE has_attachments = 1 AND (LOWER(subject) LIKE '%report domain%' OR LOWER(subject) LIKE '%dmarc%' OR LOWER(from_addr) LIKE '%dmarc%')"
+                    ).fetchall()
+                finally:
+                    idb.close()
+                for mbox, rpath in rows:
+                    rel = f"{mbox}/{rpath}"
+                    p = CONFIG.mail_root / mbox / rpath
+                    if rel not in seen_paths and p.is_file():
+                        seen_paths.add(rel)
+                        candidate_files.append((rel, p))
+            except sqlite3.Error:
+                pass
+
+        parsed_reports = []
+        touched_files = []
+        ts_now = time.time()
+        for fkey, fpath in candidate_files:
+            try:
+                mtime = fpath.stat().st_mtime
+            except OSError:
+                continue
+            if not force and fkey in known and abs(float(known[fkey]) - mtime) < 0.01:
+                continue
+            touched_files.append((fkey, mtime, ts_now))
+            for xml_blob in _extract_dmarc_xml_blobs_from_eml(fpath):
+                try:
+                    rep = _parse_dmarc_xml_bytes(xml_blob, received_at=mtime)
+                    if rep:
+                        parsed_reports.append(rep)
+                except Exception:
+                    continue
+
+        inserted_count = 0
+        if touched_files or parsed_reports:
+            with SENT_INDEX._lock:
+                db = SENT_INDEX._connect()
+                try:
+                    _ensure_dmarc_schema(db)
+                    with db:
+                        for fkey, mtime, p_at in touched_files:
+                            db.execute(
+                                "INSERT OR REPLACE INTO dmarc_parsed_files(file_key, mtime, parsed_at) VALUES (?, ?, ?)",
+                                (fkey, mtime, p_at),
+                            )
+                        for rep in parsed_reports:
+                            cur = db.execute(
+                                """
+                                INSERT OR IGNORE INTO dmarc_reports(
+                                    report_uid, org_name, org_email, report_id, domain,
+                                    date_begin, date_end, policy_p, policy_adkim, policy_aspf,
+                                    total_count, pass_count, dkim_pass_count, spf_pass_count,
+                                    quarantine_count, reject_count, received_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    rep["report_uid"], rep["org_name"], rep["org_email"], rep["report_id"], rep["domain"],
+                                    rep["date_begin"], rep["date_end"], rep["policy_p"], rep["policy_adkim"], rep["policy_aspf"],
+                                    rep["total_count"], rep["pass_count"], rep["dkim_pass_count"], rep["spf_pass_count"],
+                                    rep["quarantine_count"], rep["reject_count"], rep["received_at"],
+                                ),
+                            )
+                            if cur.rowcount:
+                                inserted_count += 1
+                                for ritem in rep["records"]:
+                                    db.execute(
+                                        """
+                                        INSERT INTO dmarc_records(
+                                            report_uid, domain, org_name, date_end, source_ip, msg_count,
+                                            disposition, dkim_eval, spf_eval, header_from, envelope_from,
+                                            dkim_domain, spf_domain
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        """,
+                                        (
+                                            rep["report_uid"], rep["domain"], rep["org_name"], rep["date_end"],
+                                            ritem["source_ip"], ritem["msg_count"], ritem["disposition"],
+                                            ritem["dkim_eval"], ritem["spf_eval"], ritem["header_from"],
+                                            ritem["envelope_from"], ritem["dkim_domain"], ritem["spf_domain"],
+                                        ),
+                                    )
+                finally:
+                    db.close()
+
+        _LAST_DMARC_SYNC = time.monotonic()
+        return inserted_count
+
+
+def get_dmarc_analytics(days=30, domain_filter="", force_sync=False):
+    sync_dmarc_reports(force=force_sync)
+    cfg = deliverability_config(mask_secret=True)
+    days_clamped = min(365, max(1, int(days or 30)))
+    cutoff = int(time.time() - days_clamped * 86400)
+    dom_q = str(domain_filter or "").strip().lower()
+    outbound_ip = _detect_outbound_ipv4()
+
+    SENT_INDEX._ensure_ready()
+    db = SENT_INDEX._connect()
+    try:
+        _ensure_dmarc_schema(db)
+        where = "WHERE date_end >= ?"
+        params = [cutoff]
+        if dom_q:
+            where += " AND domain = ?"
+            params.append(dom_q)
+
+        sum_row = db.execute(
+            f"""
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(total_count), 0),
+                COALESCE(SUM(pass_count), 0),
+                COALESCE(SUM(dkim_pass_count), 0),
+                COALESCE(SUM(spf_pass_count), 0),
+                COALESCE(SUM(quarantine_count), 0),
+                COALESCE(SUM(reject_count), 0)
+            FROM dmarc_reports {where}
+            """,
+            params,
+        ).fetchone()
+
+        org_rows = db.execute(
+            f"""
+            SELECT org_name, COUNT(*), SUM(total_count), SUM(pass_count), SUM(quarantine_count + reject_count)
+            FROM dmarc_reports {where}
+            GROUP BY org_name ORDER BY SUM(total_count) DESC LIMIT 12
+            """,
+            params,
+        ).fetchall()
+
+        dom_rows = db.execute(
+            f"""
+            SELECT domain, COUNT(*), SUM(total_count), SUM(pass_count), SUM(dkim_pass_count), SUM(spf_pass_count), SUM(quarantine_count + reject_count)
+            FROM dmarc_reports {where}
+            GROUP BY domain ORDER BY SUM(total_count) DESC
+            """,
+            params,
+        ).fetchall()
+
+        rec_rows = db.execute(
+            f"""
+            SELECT date_end, org_name, domain, source_ip, msg_count, disposition, dkim_eval, spf_eval, header_from, dkim_domain, spf_domain
+            FROM dmarc_records {where}
+            ORDER BY date_end DESC, id DESC LIMIT 120
+            """,
+            params,
+        ).fetchall()
+
+        all_domains = [r[0] for r in db.execute("SELECT DISTINCT domain FROM dmarc_reports ORDER BY domain").fetchall()]
+    finally:
+        db.close()
+
+    reports_cnt = int(sum_row[0] or 0)
+    total_msgs = int(sum_row[1] or 0)
+    pass_msgs = int(sum_row[2] or 0)
+    dkim_msgs = int(sum_row[3] or 0)
+    spf_msgs = int(sum_row[4] or 0)
+    quar_msgs = int(sum_row[5] or 0)
+    rej_msgs = int(sum_row[6] or 0)
+
+    def _pct(num, den):
+        return round(num * 100.0 / den, 1) if den > 0 else 100.0
+
+    # Separate authorized vs spoofed counts so third-party spoofing attempts blocked by p=reject are transparent
+    own_total = own_pass = spoof_blocked = 0
+    records_out = []
+    for (dend, org, dom, sip, cnt, disp, dkim_e, spf_e, hfrom, dkim_d, spf_d) in rec_rows:
+        is_self_ip = bool(outbound_ip and sip == outbound_ip)
+        is_auth = is_self_ip or dkim_e == "pass" or spf_e == "pass"
+        if is_auth:
+            source_tag = "本机直发 IP" if is_self_ip else "授权中继 / 转发"
+            own_total += cnt
+            if dkim_e == "pass" or spf_e == "pass":
+                own_pass += cnt
+        else:
+            source_tag = "外部伪造源 (已拦截)" if disp in {"reject", "quarantine"} else "未对齐发信源"
+            if disp in {"reject", "quarantine"}:
+                spoof_blocked += cnt
+        records_out.append({
+            "date_end": dend,
+            "org_name": org,
+            "domain": dom,
+            "source_ip": sip,
+            "source_tag": source_tag,
+            "is_authorized": is_auth,
+            "count": cnt,
+            "disposition": disp,
+            "dkim": dkim_e,
+            "spf": spf_e,
+            "header_from": hfrom,
+            "dkim_domain": dkim_d,
+            "spf_domain": spf_d,
+        })
+
+    rua_email = str(cfg.get("dmarc_rua_email") or "dmarc@example.com")
+    effective_pass_rate = _pct(own_pass, own_total) if own_total > 0 else _pct(pass_msgs, total_msgs)
+    return {
+        "days": days_clamped,
+        "outbound_ipv4": outbound_ip,
+        "rua_email": rua_email,
+        "recommended_txt": f"v=DMARC1; p=reject; rua=mailto:{rua_email}; adkim=r; aspf=r",
+        "available_domains": sorted(set(all_domains) | _local_hosted_domains()),
+        "summary": {
+            "reports": reports_cnt,
+            "total_messages": total_msgs,
+            "pass_messages": pass_msgs,
+            "own_total": own_total,
+            "own_pass": own_pass,
+            "own_pass_rate": effective_pass_rate,
+            "pass_rate": _pct(pass_msgs, total_msgs),
+            "dkim_pass_rate": _pct(dkim_msgs, own_total if own_total >= dkim_msgs and own_total > 0 else total_msgs),
+            "spf_pass_rate": _pct(spf_msgs, own_total if own_total >= spf_msgs and own_total > 0 else total_msgs),
+            "quarantined": quar_msgs,
+            "rejected": rej_msgs,
+            "spoof_blocked": spoof_blocked,
+        },
+        "by_org": [
+            {
+                "org_name": r[0],
+                "reports": int(r[1] or 0),
+                "total": int(r[2] or 0),
+                "passed": int(r[3] or 0),
+                "blocked": int(r[4] or 0),
+                "pass_rate": _pct(int(r[3] or 0), int(r[2] or 0)),
+            }
+            for r in org_rows
+        ],
+        "by_domain": [
+            {
+                "domain": r[0],
+                "reports": int(r[1] or 0),
+                "total": int(r[2] or 0),
+                "passed": int(r[3] or 0),
+                "dkim_passed": int(r[4] or 0),
+                "spf_passed": int(r[5] or 0),
+                "blocked": int(r[6] or 0),
+                "pass_rate": _pct(int(r[3] or 0), int(r[2] or 0)),
+            }
+            for r in dom_rows
+        ],
+        "records": records_out,
+    }
+
+
+# --- DNS & Health Checks ---
 def _dig_short(*args):
     for resolver in ("@1.1.1.1", "@8.8.8.8", ""):
         cmd = ["dig", "+time=2", "+tries=1", "+short"]
@@ -5256,7 +6267,6 @@ def _dig_short(*args):
 def _join_txt_records(lines):
     out = []
     for line in lines:
-        # dig +short wraps TXT chunks in quotes: "v=DKIM1; ..." "p=..."
         parts = re.findall(r'"([^"]*)"', line)
         out.append("".join(parts) if parts else line.strip('"'))
     return out
@@ -5301,12 +6311,16 @@ def _mailu_hostname():
             for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("HOSTNAME="):
                     return line.split("=", 1)[1].strip()
+                if line.startswith("HOSTNAMES="):
+                    first = line.split("=", 1)[1].split(",", 1)[0].strip()
+                    if first:
+                        return first
         except OSError:
             pass
     return "mail.example.com"
 
 
-def _check_single_domain_dns(domain, mail_host, ipv4):
+def _check_single_domain_dns(domain, mail_host, ipv4, rua_email="dmarc@example.com"):
     mx_lines = _dig_short("MX", domain)
     txt_lines = _join_txt_records(_dig_short("TXT", domain))
     dkim_lines = _join_txt_records(_dig_short("TXT", f"dkim._domainkey.{domain}"))
@@ -5318,10 +6332,14 @@ def _check_single_domain_dns(domain, mail_host, ipv4):
     mx_ok = mail_host.lower() in mx_hosts or bool(mx_hosts)
     mx_exact = mail_host.lower() in mx_hosts
 
-    # SPF check
+    # SPF check (detect RFC 7208 duplicate v=spf1 permerror)
     spf_records = [t for t in txt_lines if t.lower().startswith("v=spf1")]
-    spf_val = spf_records[0] if spf_records else ""
-    spf_ok = bool(spf_val) and (mail_host.lower() in spf_val.lower() or "mx" in spf_val.lower() or (ipv4 and ipv4 in spf_val))
+    spf_dup = len(spf_records) > 1
+    spf_val = (" | [冲突多条] ".join(spf_records)) if spf_dup else (spf_records[0] if spf_records else "")
+    spf_ok = (not spf_dup) and bool(spf_val) and (
+        mail_host.lower() in spf_val.lower() or "mx" in spf_val.lower() or (ipv4 and ipv4 in spf_val)
+    )
+    spf_status = "error" if spf_dup else ("ok" if spf_ok else ("warn" if spf_val else "error"))
 
     # DKIM check
     dkim_records = [t for t in dkim_lines if "p=" in t]
@@ -5334,14 +6352,23 @@ def _check_single_domain_dns(domain, mail_host, ipv4):
     dkim_match = bool(local_pub and dns_pub and local_pub == dns_pub)
     dkim_status = "ok" if dkim_match else ("warn" if dns_pub and not local_pub else "error")
 
-    # DMARC check
+    # DMARC check (detect RFC 7489 §6.6.3 duplicate _dmarc invalidation + check rua= presence)
     dmarc_records = [t for t in dmarc_lines if t.upper().startswith("V=DMARC1")]
-    dmarc_val = dmarc_records[0] if dmarc_records else ""
+    dmarc_dup = len(dmarc_records) > 1
+    dmarc_val = (" | [冲突多条，请删旧留一] ".join(dmarc_records)) if dmarc_dup else (dmarc_records[0] if dmarc_records else "")
     dmarc_policy = ""
-    if dmarc_val:
-        pm = re.search(r"\bp=([a-zA-Z]+)", dmarc_val)
+    has_rua = False
+    if dmarc_records:
+        pm = re.search(r"\bp=([a-zA-Z]+)", dmarc_records[0])
         dmarc_policy = pm.group(1).lower() if pm else ""
-    dmarc_status = "ok" if dmarc_policy in {"quarantine", "reject"} else ("warn" if dmarc_val else "error")
+        has_rua = "rua=mailto:" in dmarc_records[0].lower()
+    if dmarc_dup:
+        dmarc_status = "warn"
+        dmarc_policy = f"重复记录({len(dmarc_records)}条)"
+    elif dmarc_policy in {"quarantine", "reject"}:
+        dmarc_status = "ok" if has_rua else "warn"
+    else:
+        dmarc_status = "warn" if dmarc_val else "error"
 
     return {
         "domain": domain,
@@ -5351,7 +6378,7 @@ def _check_single_domain_dns(domain, mail_host, ipv4):
             "recommended": f"10 {mail_host}.",
         },
         "spf": {
-            "status": "ok" if spf_ok else ("warn" if spf_val else "error"),
+            "status": spf_status,
             "value": spf_val or "未配置",
             "recommended": f"v=spf1 mx a:{mail_host} ip4:{ipv4} ~all" if ipv4 else f"v=spf1 mx a:{mail_host} ~all",
         },
@@ -5366,9 +6393,11 @@ def _check_single_domain_dns(domain, mail_host, ipv4):
         "dmarc": {
             "status": dmarc_status,
             "policy": dmarc_policy or "未设置",
+            "has_rua": has_rua,
+            "duplicate": dmarc_dup,
             "value": dmarc_val or "未配置",
             "recommended_host": f"_dmarc.{domain}",
-            "recommended": f"v=DMARC1; p=quarantine; rua=mailto:postmaster@{domain}; adkim=r; aspf=r",
+            "recommended": f"v=DMARC1; p=reject; rua=mailto:{rua_email}; adkim=r; aspf=r",
         },
     }
 
@@ -5393,6 +6422,7 @@ def deliverability_health_report():
     ipv4 = _detect_outbound_ipv4()
     ptr_records = [p.rstrip(".") for p in _dig_short("-x", ipv4)] if ipv4 else []
     ptr_ok = any(p.lower() == mail_host.lower() for p in ptr_records)
+    rua_email = str(cfg.get("dmarc_rua_email") or "dmarc@example.com")
 
     domains = [d["name"] for d in list_domains()]
     domain_results = []
@@ -5400,26 +6430,30 @@ def deliverability_health_report():
     with _ThreadPoolExecutor(max_workers=min(10, max(2, len(domains) + 2))) as pool:
         f_p25 = pool.submit(_probe_tcp_port, ["gmail-smtp-in.l.google.com", "mx3.qq.com"], 25)
         f_p587 = pool.submit(_probe_tcp_port, ["smtp.gmail.com", "smtp.resend.com"], 587)
-        futures = [pool.submit(_check_single_domain_dns, d, mail_host, ipv4) for d in domains]
+        futures = [pool.submit(_check_single_domain_dns, d, mail_host, ipv4, rua_email) for d in domains]
         domain_results = [f.result() for f in futures]
         ports_status = {"25": f_p25.result(), "587": f_p587.result()}
 
     # Live Postfix runtime check
     postfix_proto = "unknown"
     swift_rewrite_active = False
+    fallback_active = False
     try:
-        proc = subprocess.run(["docker", "exec", "mailu-smtp-1", "postconf", "-h", "inet_protocols", "header_checks"],
-                              capture_output=True, text=True, timeout=5)
+        proc = subprocess.run(
+            ["docker", "exec", "mailu-smtp-1", "postconf", "-h", "inet_protocols", "header_checks", "smtp_fallback_relay"],
+            capture_output=True, text=True, timeout=5,
+        )
         if proc.returncode == 0:
             lines = proc.stdout.splitlines()
             if lines:
                 postfix_proto = lines[0].strip()
             if len(lines) > 1 and "swift-msgid.pcre" in lines[1]:
                 swift_rewrite_active = True
+            if len(lines) > 2 and "10027" in lines[2]:
+                fallback_active = True
     except (OSError, subprocess.SubprocessError):
         pass
 
-    # Recent 24h, today quota & recipient provider breakdown
     now_ts = time.time()
     day_ago = now_ts - 86400
     today_start = datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -5477,6 +6511,9 @@ def deliverability_health_report():
             "inet_protocols": postfix_proto,
             "ipv4_locked": postfix_proto == "ipv4",
             "swift_rewrite_active": swift_rewrite_active,
+            "otp_rewrite_active": bool(cfg.get("otp_rewrite_enabled", True)),
+            "otp_sender_email": cfg.get("otp_sender_email", "auth@example.com"),
+            "fallback_active": fallback_active,
         },
         "stats_24h": {
             "sent": int(stats_row[0] or 0),
@@ -5547,7 +6584,6 @@ def extract_mail_insights(subject="", text="", html_body=""):
     if not plain and html_body:
         stripped = re.sub(r"(?is)<(style|script|head|noscript)[^>]*>.*?</\1>", " ", str(html_body))
         plain = html_to_text(stripped)
-    # Collapse excessive blank lines/indentation while keeping line breaks
     plain_clean = "\n".join(line.strip() for line in plain.splitlines() if line.strip())
     combined = f"{subject or ''}\n{plain_clean}"
 
@@ -5581,7 +6617,6 @@ def extract_mail_insights(subject="", text="", html_body=""):
             continue
         _add_code(cand, strict_context=False)
 
-    # Extract genuine verification / action URLs only (ignore social/privacy/footer links)
     scored_links = []
     seen_urls = set()
 
@@ -6198,9 +7233,15 @@ def send_message(payload, allow_unlisted_sender=False):
             "attachments": [{"filename": item["filename"], "size": len(item["data"]), "inline": item["inline"]} for item in attachments],
             "size": len(message.as_bytes()),
         }
-    with smtplib.SMTP("127.0.0.1", 25, timeout=20) as smtp:
-        smtp.send_message(message, from_addr=sender, to_addrs=all_recipients)
-    return {"sent": True, "from": sender, "to": recipients, "cc": cc, "bcc": bcc, "subject": subject, "attachments": len(attachments), "message_id": message["Message-ID"]}
+    raw_msg_bytes, effective_sender, guard_meta = transform_outbound_raw_message(
+        message.as_bytes(), mail_from=sender, rcpts=all_recipients
+    )
+    try:
+        reinject_to_postfix_10026(raw_msg_bytes, effective_sender, all_recipients)
+    except Exception:
+        with smtplib.SMTP("127.0.0.1", 25, timeout=20) as smtp:
+            smtp.sendmail(effective_sender, all_recipients, raw_msg_bytes)
+    return {"sent": True, "from": effective_sender, "original_from": sender, "otp_rewritten": bool(guard_meta.get("otp_rewritten")), "to": recipients, "cc": cc, "bcc": bcc, "subject": subject, "attachments": len(attachments), "message_id": message["Message-ID"]}
 
 
 def json_bytes(value):
@@ -6408,6 +7449,12 @@ main{max-width:1600px;margin:auto;padding:22px 24px 36px}
 .alert-card{padding:14px 18px;border:1px solid #f5d0a9;border-left:3px solid #d97706;border-radius:6px;background:#fffbeb;color:#78350f;margin-bottom:16px;font-size:13px;line-height:1.65}
 .alert-card strong{display:block;font-size:14px;margin-bottom:4px;color:#92400e}
 .alert-card code{padding:1px 5px;border-radius:4px;background:rgba(217,119,6,.12);font-size:12px}
+.dmarc-guide{padding:12px 15px;border:1px solid #dbe6fb;border-left:3px solid var(--accent);border-radius:6px;background:#f5f8ff;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12.5px}
+.dmarc-guide code{padding:3px 7px;border-radius:4px;background:#fff;border:1px solid #cfe0fb;font:12px ui-monospace,Consolas,monospace;color:#1e3a8a;user-select:all}
+.dmarc-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.dmarc-kpi{padding:12px 14px;border:1px solid var(--line);border-radius:5px;background:var(--card,#fff)}
+.dmarc-kpi small{display:block;color:var(--muted);font-size:11.5px;margin-bottom:4px}
+.dmarc-kpi strong{font-size:20px;font-weight:650}
 .grid-two{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);gap:16px;align-items:start}
 .panel{border:1px solid var(--line);border-radius:6px;padding:18px;margin-bottom:16px;background:var(--card,#fff)}
 .panel-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
@@ -6438,15 +7485,18 @@ tbody tr:last-child td{border-bottom:0}
 .inline-add{display:grid;grid-template-columns:minmax(180px,1fr) minmax(180px,1.2fr) auto;gap:8px;margin-bottom:12px}
 html[data-theme="dark"] .alert-card{background:#261c0d;border-color:#694511;color:#fcd34d}
 html[data-theme="dark"] .alert-card strong{color:#fde68a}
+html[data-theme="dark"] .dmarc-guide{background:#121b2c;border-color:#233452;border-left-color:#5b8af5;color:#cbd5e1}
+html[data-theme="dark"] .dmarc-guide code{background:#0b111e;border-color:#2b3f63;color:#93c5fd}
+html[data-theme="dark"] .dmarc-kpi{background:#111827;border-color:#1f2a3d}
 html[data-theme="dark"] .dns-rec{background:#0d1320;border-color:#24324a;color:#94a3b8}
 html[data-theme="dark"] .badge.ok{background:rgba(16,185,129,.16);color:#34d399}
 html[data-theme="dark"] .badge.warn{background:rgba(245,158,11,.16);color:#fbbf24}
 html[data-theme="dark"] .badge.error{background:rgba(239,68,68,.18);color:#f87171}
 html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f7}
-@media(max-width:1200px){.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.grid-two{grid-template-columns:1fr}}
-@media(max-width:720px){main{padding:14px 12px}.stats,.field-grid,.switches,.inline-add{grid-template-columns:1fr}}
+@media(max-width:1200px){.stats,.dmarc-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}.grid-two{grid-template-columns:1fr}}
+@media(max-width:720px){main{padding:14px 12px}.stats,.dmarc-kpis,.field-grid,.switches,.inline-add{grid-template-columns:1fr}}
 </style></head>
-<body><header><a href="../">← 邮件控制</a><h1>投递护航与反拉黑中心</h1><p>Postfix 分域名平滑限速 · 纯 IPv4 出站 · 硬退信自动熔断 · 多域名 DNS 体检 · 外部 SMTP 智能分流</p></header>
+<body><header><a href="../">← 邮件控制</a><h1>投递护航与反拉黑中心</h1><p>验证码发件身份隔离 · Postfix 分域名平滑限速 · 外部中继 Reply-To 保真与 4xx 兜底 · DMARC 投递率监控 · 多域名 DNS 体检</p></header>
 <main id="deliverability-root">
 <div id="status" class="status-bar" role="status" aria-live="polite">正在加载投递护航状态…</div>
 
@@ -6455,7 +7505,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
   <div class="stat"><small>近 24 小时已送达 / 延迟</small><strong id="st-sent">0</strong><div class="muted" id="st-deferred-sub" style="margin-top:4px">延迟 0 · 退信 0</div></div>
   <div class="stat"><small>护航拦截死信 / 退订</small><strong id="st-suppressed">0</strong><div class="muted" style="margin-top:4px">本机队列自动熔断</div></div>
   <div class="stat"><small>出站端口 25 / 587 连通性</small><div id="st-ports" style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">检测中…</div></div>
-  <div class="stat"><small>出站协议 / PTR / 特征修复</small><div id="st-proto" style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">检测中…</div></div>
+  <div class="stat"><small>信誉隔离 / PTR / 兜底状态</small><div id="st-proto" style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">检测中…</div></div>
 </section>
 
 <div id="provider-bar" class="panel" style="padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
@@ -6491,9 +7541,52 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
   </div>
 </section>
 
+<section class="panel">
+  <div class="panel-head">
+    <div>
+      <h2>DMARC 投递率与大厂认证报表监控（RUA Aggregate Monitor）</h2>
+      <span class="muted">自动扫描并去重解析 Google、Microsoft Outlook、Yahoo、腾讯/网易发回的 XML / ZIP / GZ 聚合认证报表</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="dmarc-domain" style="min-height:34px;padding:4px 8px">
+        <option value="">全部域名</option>
+      </select>
+      <select id="dmarc-days" style="min-height:34px;padding:4px 8px">
+        <option value="7">近 7 天</option>
+        <option value="30" selected>近 30 天</option>
+        <option value="90">近 90 天</option>
+        <option value="365">近 1 年</option>
+      </select>
+      <button id="btn-dmarc-sync" type="button" class="secondary small">立即扫描新报表</button>
+    </div>
+  </div>
+  <div class="dmarc-guide">
+    <div>
+      <b>DNS 手动添加指引（主机记录 <code>_dmarc</code>，类型 <code>TXT</code>）：</b>
+      <code id="dmarc-rec-txt">v=DMARC1; p=reject; rua=mailto:dmarc@example.com; adkim=r; aspf=r</code>
+      <span class="muted" style="margin-left:6px">（系统已自动创建 <code>dmarc@example.com</code> 别名并同时兼容历史 <code>admin@example.com</code> 报表）</span>
+    </div>
+    <button id="btn-copy-dmarc" type="button" class="secondary small">复制 TXT 记录</button>
+  </div>
+  <div class="dmarc-kpis">
+    <div class="dmarc-kpi"><small>已解析大厂报表</small><strong id="dm-reports">0</strong><div class="muted" id="dm-orgs-sub" style="margin-top:3px">等待加载…</div></div>
+    <div class="dmarc-kpi"><small>报表覆盖发信总量</small><strong id="dm-total">0</strong><div class="muted" style="margin-top:3px">各大厂实际接收统计</div></div>
+    <div class="dmarc-kpi"><small>DMARC 认证放行率</small><strong id="dm-pass-rate" style="color:var(--ok)">100%</strong><div class="muted" id="dm-pass-sub" style="margin-top:3px">通过 0 封</div></div>
+    <div class="dmarc-kpi"><small>DKIM / SPF 对齐率</small><strong id="dm-dkim-spf">100% / 100%</strong><div class="muted" style="margin-top:3px">DKIM 签名 / SPF 源对齐</div></div>
+    <div class="dmarc-kpi"><small>异常隔离 / 拦截伪造</small><strong id="dm-blocked">0</strong><div class="muted" id="dm-spoof-sub" style="margin-top:3px">垃圾箱 0 · 拒收 0</div></div>
+  </div>
+  <div id="dm-org-badges" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"></div>
+  <div class="table-wrap" style="max-height:360px">
+    <table>
+      <thead><tr><th>评估结束日期</th><th>报告大厂</th><th>受检域名</th><th>发信源 IP / 身份归属</th><th class="nowrap">邮件数</th><th class="nowrap">DKIM 对齐</th><th class="nowrap">SPF 对齐</th><th class="nowrap">大厂处置结果</th></tr></thead>
+      <tbody id="dmarc-rows"><tr><td colspan="8" class="empty">正在解析邮箱中的 DMARC 聚合报表…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
 <div class="grid-two">
   <section class="panel">
-    <div class="panel-head"><h2>Postfix 反拉黑加固与分域名平滑限速</h2></div>
+    <div class="panel-head"><h2>Postfix 反拉黑加固、验证码专号转换与分流中继</h2></div>
     <form id="policy-form">
       <div class="switches">
         <label><input id="cfg-ipv4" type="checkbox"><div><b>强制纯 IPv4 出站</b><small>关闭无反向解析的 IPv6 发信，避免 Gmail `550-5.7.1 PTR` 拒信</small></div></label>
@@ -6502,6 +7595,26 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
         <label><input id="cfg-ratelimit" type="checkbox"><div><b>启用分域名队列平滑限速</b><small>自动把腾讯/网易与 Gmail/微软分流至慢速/礼貌队列，防止并发脉冲封禁</small></div></label>
         <label style="grid-column:1/-1"><input id="cfg-autosuppress" type="checkbox"><div><b>硬退信与退订自动熔断</b><small>遇到 `550 Mailbox not found` 死信地址自动拉入本地拦截，不再向对方 MX 重试</small></div></label>
       </div>
+
+      <h3 style="margin:4px 0 10px">注册 / 忘记密码 / 验证码智能发件身份转换（免改 v2board 代码，DKIM=PASS）</h3>
+      <div class="switches" style="border-bottom:0;padding-bottom:4px;margin-bottom:8px">
+        <label style="grid-column:1/-1"><input id="cfg-otp-enabled" type="checkbox"><div><b>启用 `*@指定域` 验证码与账号安全信发件人自动分离</b><small>当业务系统使用 `support@example.com` 发送注册/找回密码/验证码邮件时，在 DKIM 签名前自动转换为专用 `auth@example.com` 并保留原 `Reply-To`，与到期提醒邮件彻底隔离信誉</small></div></label>
+      </div>
+      <div class="field-grid" style="margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--line)">
+        <div>
+          <label for="cfg-otp-domains">触发转换的原发件域名（匹配 `*@域名`）</label>
+          <input id="cfg-otp-domains" placeholder="例如 example.com">
+        </div>
+        <div>
+          <label for="cfg-otp-sender">转换后的验证码专用发件邮箱</label>
+          <input id="cfg-otp-sender" type="email" placeholder="例如 auth@example.com">
+        </div>
+        <div class="full">
+          <label for="cfg-otp-keywords">注册 / 忘记密码 / 验证码识别主题词（逗号分隔，命中任一词即走专用发件号）</label>
+          <textarea id="cfg-otp-keywords" rows="2" placeholder="验证码, 注册, 忘记密码, 找回密码, 重置密码, 登录验证, verification, reset password, otp"></textarea>
+        </div>
+      </div>
+
       <div class="field-grid">
         <div>
           <label for="cfg-swift-domain">Message-ID 替换目标域名</label>
@@ -6537,9 +7650,11 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
         </div>
       </div>
 
-      <h3 style="margin:20px 0 10px;padding-top:14px;border-top:1px solid var(--line)">智能外部 SMTP 分流中继（可选，解决微软 S3150 等机房段封锁）</h3>
+      <h3 style="margin:20px 0 10px;padding-top:14px;border-top:1px solid var(--line)">智能外部 SMTP 分流中继与 4xx 兜底（解决微软 S3150 封锁 & 频控秒级补发）</h3>
       <div class="switches" style="border-bottom:0;padding-bottom:4px;margin-bottom:8px">
-        <label style="grid-column:1/-1"><input id="cfg-relay-enabled" type="checkbox"><div><b>启用外部 SMTP 中继分流</b><small>可将特定难投递域（如 `outlook.com, hotmail.com, live.com`）单独交由 Resend / Amazon SES / SendGrid 投递，其余域继续本机直发</small></div></label>
+        <label style="grid-column:1/-1"><input id="cfg-relay-enabled" type="checkbox"><div><b>启用外部 SMTP 中继分流</b><small>将指定难投递域（如 `outlook.com, hotmail.com, live.com`）交由 Resend / SES 投递，其余域继续本机 25 端口免费直发</small></div></label>
+        <label><input id="cfg-relay-replyto" type="checkbox"><div><b>自动保留原发件箱 `Reply-To`</b><small>重写为 `support@relay.example.com` 发信时自动注入原邮箱 `Reply-To`，用户点回复仍回到你本机收件箱</small></div></label>
+        <label><input id="cfg-relay-fallback" type="checkbox"><div><b>启用本机直发 4xx 临时受阻自动兜底</b><small>当本机 25 端口直发 QQ/Gmail 偶遇 `421/450` 临时限流时自动切走外部中继秒级补发</small></div></label>
       </div>
       <div class="field-grid">
         <div>
@@ -6569,9 +7684,13 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
           <label for="cfg-relay-pw">SASL 密码 / API Key（可选）</label>
           <input id="cfg-relay-pw" type="password" autocomplete="new-password" placeholder="未修改可留原值">
         </div>
-        <div class="full">
-          <label for="cfg-relay-from">中继发件人重写邮箱（重要：如 Resend 仅认证了独立域名邮箱，例如 <code>support@relay.example.com</code>，留空则保留原发件人）</label>
-          <input id="cfg-relay-from" type="email" placeholder="例如 support@relay.example.com（仅走此外部中继的邮件会自动改写 From 并由对方重签 DKIM）">
+        <div>
+          <label for="cfg-relay-from">中继发件人重写邮箱（如 <code>support@relay.example.com</code>）</label>
+          <input id="cfg-relay-from" type="email" placeholder="例如 support@relay.example.com">
+        </div>
+        <div>
+          <label for="cfg-dmarc-rua">DMARC 聚合报表接收邮箱（自动建别名）</label>
+          <input id="cfg-dmarc-rua" type="email" placeholder="例如 dmarc@example.com">
         </div>
       </div>
       <div class="toolbar" style="margin-top:16px">
@@ -6598,7 +7717,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
     <div class="toolbar" style="margin-top:0">
       <input id="sup-search" placeholder="搜索拦截邮箱或退信原因…" style="flex:1">
     </div>
-    <div class="table-wrap" style="max-height:560px">
+    <div class="table-wrap" style="max-height:760px">
       <table>
         <thead><tr><th>被拦截收件人 / 来源</th><th>触发原因 / 回执摘要</th><th class="nowrap">更新时间</th><th class="nowrap">操作</th></tr></thead>
         <tbody id="sup-rows"><tr><td colspan="4" class="empty">正在加载熔断名单…</td></tr></tbody>
@@ -6643,7 +7762,13 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       const protoOk=h.postfix?.ipv4_locked;
       const ptrOk=h.ptr?.status==='ok';
       const swOk=!!h.postfix?.swift_rewrite_active;
-      $('#st-proto').innerHTML=(protoOk?'<span class="badge ok">纯 IPv4</span>':'<span class="badge warn">双栈 '+esc(h.postfix?.inet_protocols||'')+'</span>')+(ptrOk?'<span class="badge ok">PTR 正常</span>':'<span class="badge error">PTR 异常</span>')+(swOk?'<span class="badge ok">Swift头自动修复</span>':'<span class="badge warn">Swift头未修复</span>');
+      const otpOk=!!h.postfix?.otp_rewrite_active;
+      const fbOk=!!h.postfix?.fallback_active;
+      $('#st-proto').innerHTML=
+        (protoOk?'<span class="badge ok">纯 IPv4</span>':'<span class="badge warn">双栈</span>')+
+        (ptrOk?'<span class="badge ok">PTR 正常</span>':'<span class="badge error">PTR 异常</span>')+
+        (otpOk?`<span class="badge ok" title="注册与验证码自动转换发件人">验证码专号: ${esc(h.postfix?.otp_sender_email||'auth@example.com')}</span>`:'')+
+        (fbOk?'<span class="badge info">4xx 兜底已开启</span>':'');
       const pv=h.today?.providers||{};
       $('#pv-qq').textContent=`QQ / Foxmail：${pv.qq||0}`;
       $('#pv-netease').textContent=`网易 163/126：${pv.netease||0}`;
@@ -6652,7 +7777,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       $('#pv-other').textContent=`其他域名：${pv.other||0}`;
       $('#ptr-summary').textContent=`出口 IPv4：${h.ipv4||'未知'} · PTR 反向解析：${(h.ptr?.records||[]).join(', ')||'未配置'}（期望：${h.hostname}）`;
       if(swOk){
-        $('#swift-badge-inline').innerHTML='<span class="badge ok">✓ @swift.generated 自动改写已开启（DKIM=PASS）</span>';
+        $('#swift-badge-inline').innerHTML='<span class="badge ok">✓ @swift.generated 自动改写 + 验证码专号隔离已生效（DKIM=PASS）</span>';
         $('#swift-alert').classList.add('hidden');
       }else if(Number(h.swift_generated_7d||0)>0){
         $('#swift-badge-inline').innerHTML='';
@@ -6668,13 +7793,13 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
         if(d.mx.status!=='ok')fixes.push(`<div><b>MX</b>: <code>${esc(d.mx.recommended)}</code></div>`);
         if(d.spf.status!=='ok')fixes.push(`<div><b>SPF (TXT @)</b>: <code>${esc(d.spf.recommended)}</code></div>`);
         if(d.dkim.status!=='ok')fixes.push(`<div><b>DKIM (TXT ${esc(d.dkim.recommended_host)})</b>: <code>${esc(d.dkim.recommended)}</code></div>`);
-        if(d.dmarc.status!=='ok')fixes.push(`<div><b>DMARC (TXT ${esc(d.dmarc.recommended_host)})</b>: <code>${esc(d.dmarc.recommended)}</code></div>`);
+        if(d.dmarc.status!=='ok')fixes.push(`<div><b>DMARC (TXT ${esc(d.dmarc.recommended_host)})</b>: <code>${esc(d.dmarc.recommended)}</code>${d.dmarc.duplicate?' <b style="color:var(--danger)">（检测到多条重复 _dmarc TXT 记录，请删除旧记录仅保留 1 条！）</b>':''}</div>`);
         return `<tr>
           <td><b>${esc(d.domain)}</b></td>
           <td>${badge(d.mx.status,'已对齐','存在其他 MX','缺失')}<small>${esc(d.mx.value)}</small></td>
-          <td>${badge(d.spf.status,'已生效','需检查','缺失')}<small>${esc(d.spf.value)}</small></td>
+          <td>${badge(d.spf.status,'已生效','需检查','缺失或重复')}<small>${esc(d.spf.value)}</small></td>
           <td>${badge(d.dkim.status,'与本机密钥一致','未对齐','缺失或不匹配')}<small>${esc(d.dkim.value)}</small></td>
-          <td>${badge(d.dmarc.status,'严格 ('+d.dmarc.policy+')','观察模式 ('+d.dmarc.policy+')','未配置')}<small>${esc(d.dmarc.value)}</small></td>
+          <td>${badge(d.dmarc.status,'严格 ('+d.dmarc.policy+')','需优化 ('+d.dmarc.policy+')','未配置')}<small>${esc(d.dmarc.value)}</small></td>
           <td>${fixes.length?'<details><summary style="cursor:pointer;color:var(--accent)">查看推荐解析 ('+fixes.length+')</summary><div class="dns-rec">'+fixes.join('')+'</div></details>':'<span class="muted">全部达标</span>'}</td>
         </tr>`;
       }).join(''):'<tr><td colspan="6" class="empty">暂无托管邮件域</td></tr>';
@@ -6683,11 +7808,64 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
     }
   }
 
+  async function loadDmarc(force=false){
+    $('#btn-dmarc-sync').disabled=true;
+    try{
+      const days=$('#dmarc-days').value||'30';
+      const dom=$('#dmarc-domain').value||'';
+      const d=await api(`deliverability/dmarc-reports?days=${encodeURIComponent(days)}&domain=${encodeURIComponent(dom)}&force=${force?'1':'0'}`);
+      if(d.recommended_txt)$('#dmarc-rec-txt').textContent=d.recommended_txt;
+      const sel=$('#dmarc-domain');
+      const curVal=sel.value;
+      const opts=['<option value="">全部域名</option>'].concat((d.available_domains||[]).map(x=>`<option value="${esc(x)}"${x===curVal?' selected':''}>${esc(x)}</option>`));
+      sel.innerHTML=opts.join('');
+      const s=d.summary||{};
+      $('#dm-reports').textContent=Number(s.reports||0).toLocaleString();
+      $('#dm-orgs-sub').textContent=`覆盖 ${(d.by_org||[]).length} 家接收方邮局`;
+      $('#dm-total').textContent=Number(s.total_messages||0).toLocaleString();
+      const pr=Number(s.own_pass_rate??s.pass_rate??100);
+      $('#dm-pass-rate').textContent=`${pr}%`;
+      $('#dm-pass-rate').style.color=pr>=95?'var(--ok)':(pr>=80?'var(--warn)':'var(--danger)');
+      $('#dm-pass-sub').textContent=`本机/授权发信 ${Number(s.own_pass??s.pass_messages??0)}/${Number(s.own_total??s.total_messages??0)} 封通过`;
+      $('#dm-dkim-spf').textContent=`${s.dkim_pass_rate??100}% / ${s.spf_pass_rate??100}%`;
+      const blk=Number(s.quarantined||0)+Number(s.rejected||0);
+      $('#dm-blocked').textContent=blk.toLocaleString();
+      $('#dm-spoof-sub').textContent=`垃圾箱 ${s.quarantined||0} · 拒收 ${s.rejected||0}${s.spoof_blocked?` (含拦截外部伪造 ${s.spoof_blocked})`:''}`;
+
+      $('#dm-org-badges').innerHTML=(d.by_org||[]).map(o=>
+        `<span class="badge ${o.pass_rate>=95?'ok':(o.pass_rate>=80?'warn':'error')}">${esc(o.org_name)}：${o.passed}/${o.total} 封通过 (${o.pass_rate}%) · ${o.reports} 份报表</span>`
+      ).join('');
+
+      const recs=d.records||[];
+      const dispMap={none:['ok','正常进箱 (none)'],quarantine:['warn','隔离进垃圾箱 (quarantine)'],reject:['error','策略拒收 (reject)']};
+      $('#dmarc-rows').innerHTML=recs.length?recs.map(r=>{
+        const dt=r.date_end?new Date(r.date_end*1000).toISOString().slice(0,10):'—';
+        const dm=dispMap[r.disposition]||['info',r.disposition||'none'];
+        return `<tr>
+          <td class="nowrap">${esc(dt)}</td>
+          <td><b>${esc(r.org_name)}</b></td>
+          <td><code>${esc(r.domain)}</code></td>
+          <td><code>${esc(r.source_ip)}</code> <span class="badge ${r.is_authorized?'info':'warn'}">${esc(r.source_tag)}</span></td>
+          <td class="nowrap"><b>${Number(r.count||0)}</b></td>
+          <td class="nowrap"><span class="badge ${r.dkim==='pass'?'ok':'error'}">${esc(r.dkim)}</span>${r.dkim_domain?` <small class="muted">(${esc(r.dkim_domain)})</small>`:''}</td>
+          <td class="nowrap"><span class="badge ${r.spf==='pass'?'ok':'error'}">${esc(r.spf)}</span>${r.spf_domain?` <small class="muted">(${esc(r.spf_domain)})</small>`:''}</td>
+          <td class="nowrap"><span class="badge ${dm[0]}">${esc(dm[1])}</span></td>
+        </tr>`;
+      }).join(''):'<tr><td colspan="8" class="empty">所选时间范围内暂无 DMARC 聚合报表（配置 DNS `_dmarc` 的 `rua=` 后大厂每 24 小时会自动投递）</td></tr>';
+    }finally{
+      $('#btn-dmarc-sync').disabled=false;
+    }
+  }
+
   function fillConfig(c){
     $('#cfg-ipv4').checked=!!c.ipv4_only;
     $('#cfg-headers').checked=!!c.strip_internal_headers;
     $('#cfg-swift').checked=c.rewrite_swift_msgid!==false;
     $('#cfg-swift-domain').value=c.swift_msgid_domain||'example.com';
+    $('#cfg-otp-enabled').checked=c.otp_rewrite_enabled!==false;
+    $('#cfg-otp-domains').value=(c.otp_source_domains||['example.com']).join(', ');
+    $('#cfg-otp-sender').value=c.otp_sender_email||'auth@example.com';
+    $('#cfg-otp-keywords').value=(c.otp_subject_keywords||[]).join(', ');
     $('#cfg-daily-quota').value=c.daily_quota??500;
     $('#cfg-ratelimit').checked=!!c.rate_limit_enabled;
     $('#cfg-autosuppress').checked=!!c.auto_suppress_bounces;
@@ -6698,6 +7876,8 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
     $('#cfg-polite-conc').value=c.polite_concurrency??2;
     $('#cfg-polite-delay').value=c.polite_rate_delay_sec??3;
     $('#cfg-relay-enabled').checked=!!c.relay_enabled;
+    $('#cfg-relay-replyto').checked=c.relay_preserve_reply_to!==false;
+    $('#cfg-relay-fallback').checked=c.relay_as_fallback!==false;
     $('#cfg-relay-mode').value=c.relay_mode||'domains';
     $('#cfg-relay-domains').value=(c.relay_domains||[]).join(', ');
     $('#cfg-relay-host').value=c.relay_host||'';
@@ -6705,6 +7885,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
     $('#cfg-relay-user').value=c.relay_user||'';
     $('#cfg-relay-pw').value=c.relay_password||'';
     $('#cfg-relay-from').value=c.relay_from||'';
+    $('#cfg-dmarc-rua').value=c.dmarc_rua_email||'dmarc@example.com';
   }
 
   function readConfigForm(){
@@ -6713,6 +7894,10 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       strip_internal_headers:$('#cfg-headers').checked,
       rewrite_swift_msgid:$('#cfg-swift').checked,
       swift_msgid_domain:$('#cfg-swift-domain').value.trim()||'example.com',
+      otp_rewrite_enabled:$('#cfg-otp-enabled').checked,
+      otp_source_domains:$('#cfg-otp-domains').value,
+      otp_sender_email:$('#cfg-otp-sender').value.trim()||'auth@example.com',
+      otp_subject_keywords:$('#cfg-otp-keywords').value,
       daily_quota:Number($('#cfg-daily-quota').value||500),
       rate_limit_enabled:$('#cfg-ratelimit').checked,
       auto_suppress_bounces:$('#cfg-autosuppress').checked,
@@ -6723,13 +7908,16 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       polite_concurrency:Number($('#cfg-polite-conc').value||2),
       polite_rate_delay_sec:Number($('#cfg-polite-delay').value||0),
       relay_enabled:$('#cfg-relay-enabled').checked,
+      relay_preserve_reply_to:$('#cfg-relay-replyto').checked,
+      relay_as_fallback:$('#cfg-relay-fallback').checked,
       relay_mode:$('#cfg-relay-mode').value,
       relay_domains:$('#cfg-relay-domains').value,
       relay_host:$('#cfg-relay-host').value.trim(),
       relay_port:Number($('#cfg-relay-port').value||587),
       relay_user:$('#cfg-relay-user').value.trim(),
       relay_password:$('#cfg-relay-pw').value,
-      relay_from:$('#cfg-relay-from').value.trim()
+      relay_from:$('#cfg-relay-from').value.trim(),
+      dmarc_rua_email:$('#cfg-dmarc-rua').value.trim()||'dmarc@example.com'
     };
   }
 
@@ -6754,12 +7942,12 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
   $('#policy-form').onsubmit=async e=>{
     e.preventDefault();
     $('#btn-save-cfg').disabled=true;
-    setStatus('正在写入 Postfix 策略并热重载发信引擎…');
+    setStatus('正在写入 Postfix 策略并热重载发信护航引擎…');
     try{
       const j=await api('deliverability/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readConfigForm())});
       fillConfig(j.config||{});
-      setStatus('投递护航策略已生效，Postfix 队列配置已完成热更新','ok');
-      await loadHealth();
+      setStatus('投递护航策略（含验证码发件转换与中继兜底）已生效并完成 Postfix 热更新','ok');
+      await Promise.all([loadHealth(),loadDmarc(false)]);
     }catch(err){setStatus(err.message,'error')}
     finally{$('#btn-save-cfg').disabled=false}
   };
@@ -6777,6 +7965,20 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       $('#relay-test-msg').className='error';
     }finally{$('#btn-test-relay').disabled=false}
   };
+
+  $('#btn-copy-dmarc').onclick=async()=>{
+    const txt=$('#dmarc-rec-txt').textContent.trim();
+    try{
+      await navigator.clipboard.writeText(txt);
+      const b=$('#btn-copy-dmarc');
+      const old=b.textContent;
+      b.textContent='已复制 ✓';
+      setTimeout(()=>{b.textContent=old},1600);
+    }catch(_){}
+  };
+  $('#btn-dmarc-sync').onclick=()=>loadDmarc(true).then(()=>setStatus('DMARC 聚合报表扫描完成','ok')).catch(e=>setStatus(e.message,'error'));
+  $('#dmarc-days').onchange=()=>loadDmarc(false).catch(e=>setStatus(e.message,'error'));
+  $('#dmarc-domain').onchange=()=>loadDmarc(false).catch(e=>setStatus(e.message,'error'));
 
   $('#sup-add-form').onsubmit=async e=>{
     e.preventDefault();
@@ -6804,8 +8006,8 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
     }catch(err){setStatus(err.message,'error')}
   };
 
-  Promise.all([loadConfig(),loadSuppressions(),loadHealth()])
-    .then(()=>setStatus('投递护航引擎运行正常','ok'))
+  Promise.all([loadConfig(),loadSuppressions(),loadHealth(),loadDmarc(false)])
+    .then(()=>setStatus('投递护航与 DMARC 监控引擎运行正常','ok'))
     .catch(err=>setStatus(err.message,'error'));
 })();
 </script></body></html>
@@ -6818,7 +8020,7 @@ SENT_HTML = r"""<!doctype html>
 :root{--ink:#17212b;--muted:#637381;--line:#d9e1e8;--accent:#1677a8;--danger:#b42318}*{box-sizing:border-box}body{margin:0;background:#f5f7f9;color:var(--ink);font:14px system-ui,sans-serif}header{padding:18px 24px;background:#27333e;color:#fff}header a{color:#d8edf7;text-decoration:none}h1{font-size:20px;margin:10px 0 0}main{max-width:1500px;margin:24px auto;padding:0 16px}.panel{background:#fff;border:1px solid var(--line);border-radius:6px;padding:18px;margin-bottom:16px}.fields{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:12px}label{display:block;color:var(--muted);margin-bottom:6px}input,select{width:100%;padding:9px;border:1px solid #b9c7d2;border-radius:4px;font:inherit}button{padding:9px 14px;border:0;border-radius:4px;background:var(--accent);color:#fff;cursor:pointer}button.secondary{background:#64748b}button.danger{background:var(--danger)}button:disabled{opacity:.5;cursor:default}.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}.toolbar input{width:auto}.muted{color:var(--muted)}.error{color:var(--danger)}.scroll{overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:10px 8px;overflow-wrap:anywhere}th{white-space:nowrap;color:var(--muted)}td input,th input{width:auto}td button.link{background:none;color:var(--accent);padding:0;text-align:left;font:inherit}td small{display:block;margin-top:5px;color:var(--muted)}.empty{padding:30px;text-align:center;color:var(--muted)}dialog{width:min(1100px,95vw);max-height:92vh;border:1px solid var(--line);border-radius:8px;padding:20px}dialog::backdrop{background:#0006}.modal-head{display:flex;justify-content:space-between;gap:12px}.modal-head h2{margin:0;font-size:18px;overflow-wrap:anywhere}.message-frame{width:100%;height:52vh;border:1px solid var(--line);margin-top:16px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:52vh;overflow:auto;background:#f5f7f9;padding:14px}.hidden{display:none}.meta{overflow-wrap:anywhere;margin:12px 0;color:var(--muted)}@media(max-width:800px){.fields{grid-template-columns:1fr 1fr}main{margin:12px auto;padding:0 10px}}@media(max-width:480px){.fields{grid-template-columns:1fr}}
 .keyword-search{display:grid;grid-template-columns:135px minmax(0,1fr);gap:8px}.query-progress{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:12px;min-height:24px;font-size:12px;color:var(--accent)}.query-progress[hidden]{display:none}.query-progress progress{width:140px;max-width:40%;height:7px;accent-color:var(--accent)}.query-progress small{color:var(--muted)}@media(max-width:480px){.keyword-search{grid-template-columns:1fr}.query-progress progress{width:100px}}
 </style></head><body><header><a href="../">← 邮件控制</a><h1>发送邮件查询</h1></header><main>
-<section class="panel"><div class="fields"><div><label for="domain">发件域名</label><select id="domain"><option value="">全站所有域名</option></select></div><div><label for="prefix">发件前缀（配合域名）</label><input id="prefix" placeholder="例如 support"></div><div><label for="sender">完整发件邮箱</label><input id="sender" placeholder="例如 support@example.com"></div><div><label for="recipient">收件人</label><input id="recipient" placeholder="输入收件人邮箱关键词"></div><div><label for="status-filter">投递状态</label><select id="status-filter"><option value="all">全部状态</option><option value="sent">已送达</option><option value="archived">已归档</option><option value="deferred">延迟重试</option><option value="bounced">退信失败</option><option value="suppressed">护航拦截</option></select></div><div><label for="query">关键词</label><div class="keyword-search"><select id="search-field" aria-label="关键词匹配范围"><option value="all">全部（含正文）</option><option value="subject">仅主题</option><option value="body">仅正文</option><option value="sender">仅发件人</option><option value="recipient">仅收件人</option></select><input id="query" placeholder="输入主题、正文或收件人关键词"></div></div><div><label for="date-from">开始日期</label><input id="date-from" type="date"></div><div><label for="date-to">结束日期</label><input id="date-to" type="date"></div><div><label for="has-attachments">附件筛选</label><select id="has-attachments"><option value="">全部邮件</option><option value="1">仅含附件</option><option value="0">不含附件</option></select></div></div><div class="toolbar"><button id="search">查询</button><button id="reset" class="secondary">重置</button><button id="refresh" class="secondary">刷新</button><label style="margin:0"><input id="auto" type="checkbox" checked><span id="auto-label">每 5 秒自动刷新</span></label></div><div id="query-progress" class="query-progress" role="status" aria-live="polite" hidden><progress id="query-progress-bar" aria-label="查询进行中"></progress><span id="query-progress-text">正在查询发件记录…</span><small id="query-progress-elapsed"></small></div><p class="muted">统一查看全站发出的所有邮件（含 SMTP、网页邮箱、v2board/外部系统、自定义发件、营销与发件 API），不限于本地 .Sent 文件夹；新发邮件自动完整归档正文与附件，并关联 Postfix 真实投递状态。</p></section>
+<section class="panel"><div class="fields"><div><label for="domain">发件域名</label><select id="domain"><option value="">全站所有域名</option></select></div><div><label for="prefix">发件前缀（配合域名）</label><input id="prefix" placeholder="例如 support"></div><div><label for="sender">完整发件邮箱</label><input id="sender" placeholder="例如 support@example.org"></div><div><label for="recipient">收件人</label><input id="recipient" placeholder="输入收件人邮箱关键词"></div><div><label for="status-filter">投递状态</label><select id="status-filter"><option value="all">全部状态</option><option value="sent">已送达</option><option value="archived">已归档</option><option value="deferred">延迟重试</option><option value="bounced">退信失败</option><option value="suppressed">护航拦截</option></select></div><div><label for="query">关键词</label><div class="keyword-search"><select id="search-field" aria-label="关键词匹配范围"><option value="all">全部（含正文）</option><option value="subject">仅主题</option><option value="body">仅正文</option><option value="sender">仅发件人</option><option value="recipient">仅收件人</option></select><input id="query" placeholder="输入主题、正文或收件人关键词"></div></div><div><label for="date-from">开始日期</label><input id="date-from" type="date"></div><div><label for="date-to">结束日期</label><input id="date-to" type="date"></div><div><label for="has-attachments">附件筛选</label><select id="has-attachments"><option value="">全部邮件</option><option value="1">仅含附件</option><option value="0">不含附件</option></select></div></div><div class="toolbar"><button id="search">查询</button><button id="reset" class="secondary">重置</button><button id="refresh" class="secondary">刷新</button><label style="margin:0"><input id="auto" type="checkbox" checked><span id="auto-label">每 5 秒自动刷新</span></label></div><div id="query-progress" class="query-progress" role="status" aria-live="polite" hidden><progress id="query-progress-bar" aria-label="查询进行中"></progress><span id="query-progress-text">正在查询发件记录…</span><small id="query-progress-elapsed"></small></div><p class="muted">统一查看全站发出的所有邮件（含 SMTP、网页邮箱、v2board/外部系统、自定义发件、营销与发件 API），不限于本地 .Sent 文件夹；新发邮件自动完整归档正文与附件，并关联 Postfix 真实投递状态。</p></section>
 <section class="panel" id="query-results" aria-busy="false"><div class="toolbar" style="margin-top:0"><button id="delete" class="danger" disabled>删除选中记录</button><span id="selection" class="muted">已选 0 封</span><span id="status" role="status" class="muted">正在加载…</span></div><div class="scroll"><table><thead><tr><th><input id="select-all" type="checkbox" aria-label="选择当前页全部记录"></th><th>发件邮箱</th><th>主题</th><th>发件人</th><th>收件人</th><th>发送时间</th><th>状态</th></tr></thead><tbody id="rows"></tbody></table></div><div class="toolbar"><button id="prev" class="secondary">上一页</button><span id="page"></span><button id="next" class="secondary">下一页</button><label style="margin:0">每页 <select id="limit" style="width:auto"><option>25</option><option selected>50</option><option>100</option></select> 封</label></div></section></main>
 <dialog id="detail"><div class="modal-head"><h2 id="subject"></h2><button id="close" class="secondary">关闭</button></div><div id="meta" class="meta"></div><div class="toolbar"><button id="html-tab" class="flow-active-tab">HTML 正文</button><button id="text-tab" class="secondary">纯文本</button><button id="delete-one" class="danger">删除此记录</button></div><iframe id="html-view" class="message-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件正文"></iframe><pre id="text-view" class="hidden"></pre><p id="attachments" class="muted"></p></dialog>
 <script>
@@ -7073,7 +8275,7 @@ ACCOUNTS_HTML = r"""<!doctype html>
 <title>批量邮箱管理</title>
 <style>
 :root{color-scheme:light;--ink:#17212b;--muted:#637381;--line:#d9e1e8;--accent:#1677a8;--danger:#b42318;--bg:#f5f7f9;--ok:#087443}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,"Segoe UI",sans-serif}header{background:#27333e;color:#fff;padding:18px 24px}header h1{font-size:20px;margin:0 0 4px}header p{margin:0;color:#c8d2db}header a{color:#d8edf7;text-decoration:none;display:inline-block;margin-bottom:10px}main{max-width:1180px;margin:24px auto;padding:0 16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.panel{background:#fff;border:1px solid var(--line);border-radius:6px;padding:18px}.wide{grid-column:1/-1}.panel h2{font-size:16px;margin:0 0 14px}label{display:block;color:var(--muted);margin:10px 0 6px}input,select,textarea{width:100%;border:1px solid #b9c7d2;border-radius:4px;padding:9px;font:inherit;background:#fff}textarea{resize:vertical;min-height:160px}.check{display:flex;align-items:center;gap:8px}.check input{width:auto}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}button{border:0;border-radius:4px;padding:9px 14px;background:var(--accent);color:#fff;cursor:pointer;margin-top:12px}button.secondary{background:#64748b}button.danger{background:var(--danger)}button:disabled{opacity:.55;cursor:not-allowed}.status{color:var(--muted);margin:8px 0}.ok{color:var(--ok)}.error{color:var(--danger)}.summary{padding:10px;background:#f1f4f6;border:1px solid var(--line);border-radius:4px;margin-top:10px}.result{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;overflow-wrap:anywhere}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid var(--line);padding:8px;vertical-align:top}th{color:var(--muted);font-weight:600}.email{overflow-wrap:anywhere}.password{font-family:ui-monospace,monospace;word-break:break-all}.protected{color:var(--muted)}@media(max-width:760px){.grid{grid-template-columns:1fr}.wide{grid-column:auto}main{margin:12px auto;padding:0 10px}th,td{padding:6px 4px;font-size:12px}}
-</style></head><body><header><a href="../">← 返回邮件控制</a><h1>批量邮箱管理</h1><p>按域名批量创建、查看和删除邮箱账户</p></header><main><p id="status" class="status">正在加载...</p><section class="panel"><h2>选择域名</h2><select id="domain"></select><div id="domain-summary" class="summary"></div></section><div class="grid"><section class="panel"><h2>批量新增</h2><label>邮箱前缀</label><textarea id="localparts" placeholder="每行一个，也支持完整邮箱地址&#10;例如：&#10;user01&#10;user02&#10;team@example.com"></textarea><label>初始密码</label><input id="password" type="password" autocomplete="new-password" placeholder="可设置任意非空密码"><label class="check"><input id="generate-password" type="checkbox">为每个邮箱自动生成随机密码</label><label class="check"><input id="change-password" type="checkbox">首次登录强制修改密码</label><label>单邮箱配额（GB，可留空使用默认值）</label><input id="quota" type="number" min="0.1" step="0.1" placeholder="默认 1 GB"><button id="create" type="button">批量创建</button><div id="create-result" class="result"></div></section><section class="panel"><h2>删除邮箱</h2><p class="status">全局管理员账号不可批量删除。勾选后删除会同时清理对应邮箱数据目录。</p><div class="toolbar"><input id="account-filter" placeholder="搜索邮箱前缀或地址" style="max-width:220px"><button id="select-all" type="button" class="secondary small">全选可删除邮箱</button><button id="clear-all" type="button" class="secondary small">清空选择</button><button id="delete" type="button" class="danger">删除选中邮箱</button></div><div id="account-list"></div></section></div></main><script>
+</style></head><body><header><a href="../">← 返回邮件控制</a><h1>批量邮箱管理</h1><p>按域名批量创建、查看和删除邮箱账户</p></header><main><p id="status" class="status">正在加载...</p><section class="panel"><h2>选择域名</h2><select id="domain"></select><div id="domain-summary" class="summary"></div></section><div class="grid"><section class="panel"><h2>批量新增</h2><label>邮箱前缀</label><textarea id="localparts" placeholder="每行一个，也支持完整邮箱地址&#10;例如：&#10;user01&#10;user02&#10;team@example.org"></textarea><label>初始密码</label><input id="password" type="password" autocomplete="new-password" placeholder="可设置任意非空密码"><label class="check"><input id="generate-password" type="checkbox">为每个邮箱自动生成随机密码</label><label class="check"><input id="change-password" type="checkbox">首次登录强制修改密码</label><label>单邮箱配额（GB，可留空使用默认值）</label><input id="quota" type="number" min="0.1" step="0.1" placeholder="默认 1 GB"><button id="create" type="button">批量创建</button><div id="create-result" class="result"></div></section><section class="panel"><h2>删除邮箱</h2><p class="status">全局管理员账号不可批量删除。勾选后删除会同时清理对应邮箱数据目录。</p><div class="toolbar"><input id="account-filter" placeholder="搜索邮箱前缀或地址" style="max-width:220px"><button id="select-all" type="button" class="secondary small">全选可删除邮箱</button><button id="clear-all" type="button" class="secondary small">清空选择</button><button id="delete" type="button" class="danger">删除选中邮箱</button></div><div id="account-list"></div></section></div></main><script>
 const $=s=>document.querySelector(s);const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const apiRoot='../';let domains=[],accounts=[];
 async function api(path,options){const r=await fetch(apiRoot+path,options);const j=await r.json().catch(()=>({error:r.statusText}));if(!r.ok)throw Error(j.error||r.statusText);return j}
 function status(message,good=true){$('#status').textContent=message;$('#status').className='status '+(good?'ok':'error')}
@@ -7151,7 +8353,7 @@ API_HTML = r"""<!doctype html>
 <title>发件 API</title>
 <style>
 :root{color-scheme:light;--ink:#24303a;--muted:#768590;--line:#e1e7eb;--green:#18a34a;--green-dark:#0f873d;--green-soft:#e7f6ec;--danger:#d93636;--bg:#f3f6f8;--card:#fff}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,"Segoe UI",sans-serif}header{padding:18px 24px 12px;background:#fff;border-bottom:1px solid var(--line)}header h1{margin:0;font-size:22px}.crumb{margin:0 0 12px;color:var(--muted)}main{max-width:1800px;margin:0 auto;padding:18px 20px 32px}.filters{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#fff;border:1px solid var(--line);border-radius:6px;padding:14px;margin-bottom:18px}.filters label{color:var(--muted);white-space:nowrap}.filters select,.filters input{height:36px;border:1px solid #cbd6dc;border-radius:4px;background:#fff;padding:0 10px;font:inherit}.filters select{min-width:112px}.filters input{width:142px}.filters input.search{width:210px}.filters button,.toolbar button,.modal-actions button{height:36px;border:1px solid var(--green);border-radius:4px;background:#fff;color:var(--green);padding:0 15px;cursor:pointer;font:inherit}.filters button.primary,.toolbar button.primary,.modal-actions button.primary{background:var(--green);color:#fff}.filters button:hover,.toolbar button:hover,.modal-actions button:hover{border-color:var(--green-dark);background:var(--green-soft)}.filters button.primary:hover,.toolbar button.primary:hover,.modal-actions button.primary:hover{background:var(--green-dark);color:#fff}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px}.stat{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:18px 20px}.stat-title{color:var(--muted);margin-bottom:9px}.stat-title span{margin-left:6px}.stat-value{font-size:28px;font-weight:650}.toolbar{display:flex;align-items:center;gap:10px;margin-bottom:12px}.toolbar .help{color:var(--muted);text-decoration:none}.table-wrap{overflow:auto;background:#fff;border:1px solid var(--line);border-radius:6px}table{width:100%;min-width:1160px;border-collapse:collapse}th,td{text-align:left;padding:12px 10px;border-bottom:1px solid #edf1f3;vertical-align:middle;white-space:nowrap}th{color:#52616d;background:#fafbfc;font-weight:600}tbody tr:last-child td{border-bottom:0}.api-key{display:inline-flex;align-items:center;gap:7px;max-width:350px}.api-key code{display:inline-block;max-width:300px;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;color:#52616d}.copy{border:0;background:transparent;color:var(--green);cursor:pointer;padding:2px}.metric{font-variant-numeric:tabular-nums}.tag{display:inline-block;padding:4px 9px;border-radius:4px;background:var(--green-soft);color:#12813c;font-size:12px}.tag.gray{background:#f0f3f5;color:#697781}.actions{display:flex;align-items:center;gap:10px}.actions button,button.actions-link{border:0!important;background:transparent!important;color:var(--accent,var(--green))!important;padding:0!important;min-height:0!important;cursor:pointer;font:inherit;font-weight:600;text-align:left}button.actions-link:hover{text-decoration:underline}.actions button.danger{color:var(--danger)}.empty{padding:34px!important;text-align:center;color:var(--muted)}.pager{display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:12px 0;color:var(--muted)}.pager button{border:1px solid var(--line);background:#fff;border-radius:4px;padding:6px 10px;cursor:pointer}.pager button:disabled{opacity:.45;cursor:not-allowed}.status{min-height:20px;margin:4px 0 10px;color:var(--muted)}.status.error{color:var(--danger)}.status.ok{color:#087443}.modal{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(20,30,38,.52)}.modal.hidden{display:none}.modal-box{width:min(760px,100%);max-height:calc(100vh - 36px);overflow:auto;background:#fff;border-radius:7px;padding:20px;box-shadow:0 18px 60px rgba(0,0,0,.25)}.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.modal-head h2{margin:0;font-size:18px}.close{border:0;background:#eef2f4;border-radius:4px;padding:4px 10px;font-size:20px;cursor:pointer}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.form-grid .full{grid-column:1/-1}label.field{display:block;color:#52616d;margin:11px 0 6px}input.field,select.field{width:100%;height:38px;border:1px solid #cbd6dc;border-radius:4px;padding:0 10px;background:#fff;font:inherit}.switch-row{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-top:12px}.switch-row label{display:flex;align-items:center;gap:6px}.switch-row input{width:auto}.advanced{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}.advanced summary{cursor:pointer;color:var(--green);font-weight:600}.modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:18px}.modal-actions button.secondary{border-color:var(--line);color:#52616d}.secret{margin-top:12px;padding:12px;background:#fff8df;border:1px solid #ead38a;border-radius:4px;word-break:break-all}.command{white-space:pre-wrap;word-break:break-word;background:#17212b;color:#e9f2f6;border-radius:4px;padding:13px;min-height:120px}.test-result{min-height:22px;margin-top:10px}.test-result.error{color:var(--danger)}.test-result.ok{color:#087443}@media(max-width:950px){.stats{grid-template-columns:repeat(2,1fr)}}@media(max-width:620px){main{padding:12px}.stats{grid-template-columns:1fr}.filters{align-items:stretch}.filters>*{width:100%!important}.form-grid{grid-template-columns:1fr}.form-grid .full{grid-column:auto}.modal{padding:0}.modal-box{height:100%;max-height:none;border-radius:0}.toolbar{align-items:stretch;flex-wrap:wrap}.toolbar button{flex:1}}
-</style></head><body><header><p class="crumb">中控菜单　/　发件 API</p><h1>发件 API</h1></header><main><div id="status" class="status"></div><section class="filters"><label>时间范围：</label><select id="time-range"><option value="7">近7天</option><option value="30">近30天</option><option value="all">全部</option><option value="custom">自定义</option></select><input id="start-date" type="date"><span>至</span><input id="end-date" type="date"><label>状态：</label><select id="active-filter"><option value="-1">全部</option><option value="1">可用</option><option value="0">停用</option></select><label>搜索：</label><input id="keyword" class="search" placeholder="请输入 API 名称"><button id="search">查询</button><button id="refresh-data">刷新数据</button></section><section class="stats"><div class="stat"><div class="stat-title">✈<span>发送总量</span></div><div id="stat-total" class="stat-value">0</div></div><div class="stat"><div class="stat-title">✉<span>平均打开率</span></div><div id="stat-open" class="stat-value">0%</div></div><div class="stat"><div class="stat-title">↗<span>平均点击率</span></div><div id="stat-click" class="stat-value">0%</div></div><div class="stat"><div class="stat-title">⊘<span>平均退信率</span></div><div id="stat-bounce" class="stat-value">0%</div></div></section><div class="toolbar"><button id="new-api" class="primary">新建 API</button><span class="help" title="发信：POST /mail-control/api/v1/send · 查信：GET /mail-control/api/v1/mails · 提取验证码：GET /mail-control/api/v1/code（请求头 X-API-Key）">接口：POST /api/v1/send · GET /api/v1/mails · GET /api/v1/code</span></div><div class="table-wrap"><table><thead><tr><th>API 名称</th><th>API 密钥</th><th>发送量</th><th>打开率</th><th>点击率</th><th>退信率</th><th>状态</th><th>操作</th></tr></thead><tbody id="api-list"></tbody></table></div><div class="pager"><button id="prev-page">‹</button><span id="page-info">1 / 1</span><button id="next-page">›</button><select id="page-size"><option value="10">10 / 页</option><option value="20">20 / 页</option><option value="50">50 / 页</option></select><span id="total-info">Total 0</span></div></main><div id="api-modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><h2 id="api-modal-title">新建 API</h2><button class="close" data-close="api-modal">×</button></div><form id="api-form"><input id="api-id" type="hidden"><div class="form-grid"><div><label class="field">API 名称</label><input id="api-name" class="field" required placeholder="例如：Welcome"></div><div><label class="field">发件人</label><select id="api-sender" class="field" required></select></div><div><label class="field">显示名称</label><input id="api-sender-name" class="field" placeholder="例如：品牌名称"></div><div><label class="field">主题</label><input id="api-subject" class="field" placeholder="请输入邮件主题"></div><div><label class="field">邮件模板</label><select id="api-template" class="field"><option value="0">请选择邮件模板</option></select></div><div><label class="field">联系人分组</label><select id="api-group" class="field"><option value="0">不使用分组</option></select></div></div><div class="switch-row"><label><input id="api-active" type="checkbox" checked>启用 API</label><label><input id="api-can-read" type="checkbox">允许查信与提取验证码（GET /api/v1/mails、/api/v1/code）</label></div><div id="read-scope-row" class="hidden"><label class="field">允许读取的邮箱范围（留空仅限上方发件人邮箱；填 <code>*</code> 允许全站；支持 <code>*@域名</code> 或多个邮箱逗号分隔）</label><input id="api-read-mailboxes" class="field" placeholder="例如：* 或 *@example.com, support@example.com"></div><details class="advanced"><summary>高级功能</summary><div class="form-grid"><div><label class="field">IP 白名单</label><input id="api-ip" class="field" placeholder="例如：203.0.113.10, 203.0.113.0/24"></div><div><label class="field">过期时间</label><input id="api-expires" class="field" type="datetime-local"></div></div><div class="switch-row"><label><input id="api-unsubscribe" type="checkbox" checked>退订链接</label><label><input id="api-track-open" type="checkbox" checked>打开统计</label><label><input id="api-track-click" type="checkbox" checked>点击统计</label></div><div id="reset-key-row" class="switch-row hidden"><label><input id="api-reset-key" type="checkbox">保存时重置 API 密钥</label></div></details><div class="modal-actions"><button type="button" class="secondary" data-close="api-modal">取消</button><button type="submit" class="primary">保存</button></div></form><div id="new-secret" class="secret hidden"></div></div></div><div id="test-modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><h2>Test API</h2><button class="close" data-close="test-modal">×</button></div><label class="field">测试邮件</label><input id="test-recipient" class="field" type="email" placeholder="请输入测试邮箱"><label class="field">Command</label><pre id="test-command" class="command"></pre><div class="modal-actions"><button id="copy-command" type="button" class="secondary">复制命令</button><button id="send-test" type="button" class="primary">发送测试邮件</button></div><div id="test-result" class="test-result"></div></div></div><script>
+</style></head><body><header><p class="crumb">中控菜单　/　发件 API</p><h1>发件 API</h1></header><main><div id="status" class="status"></div><section class="filters"><label>时间范围：</label><select id="time-range"><option value="7">近7天</option><option value="30">近30天</option><option value="all">全部</option><option value="custom">自定义</option></select><input id="start-date" type="date"><span>至</span><input id="end-date" type="date"><label>状态：</label><select id="active-filter"><option value="-1">全部</option><option value="1">可用</option><option value="0">停用</option></select><label>搜索：</label><input id="keyword" class="search" placeholder="请输入 API 名称"><button id="search">查询</button><button id="refresh-data">刷新数据</button></section><section class="stats"><div class="stat"><div class="stat-title">✈<span>发送总量</span></div><div id="stat-total" class="stat-value">0</div></div><div class="stat"><div class="stat-title">✉<span>平均打开率</span></div><div id="stat-open" class="stat-value">0%</div></div><div class="stat"><div class="stat-title">↗<span>平均点击率</span></div><div id="stat-click" class="stat-value">0%</div></div><div class="stat"><div class="stat-title">⊘<span>平均退信率</span></div><div id="stat-bounce" class="stat-value">0%</div></div></section><div class="toolbar"><button id="new-api" class="primary">新建 API</button><span class="help" title="发信：POST /mail-control/api/v1/send · 查信：GET /mail-control/api/v1/mails · 提取验证码：GET /mail-control/api/v1/code（请求头 X-API-Key）">接口：POST /api/v1/send · GET /api/v1/mails · GET /api/v1/code</span></div><div class="table-wrap"><table><thead><tr><th>API 名称</th><th>API 密钥</th><th>发送量</th><th>打开率</th><th>点击率</th><th>退信率</th><th>状态</th><th>操作</th></tr></thead><tbody id="api-list"></tbody></table></div><div class="pager"><button id="prev-page">‹</button><span id="page-info">1 / 1</span><button id="next-page">›</button><select id="page-size"><option value="10">10 / 页</option><option value="20">20 / 页</option><option value="50">50 / 页</option></select><span id="total-info">Total 0</span></div></main><div id="api-modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><h2 id="api-modal-title">新建 API</h2><button class="close" data-close="api-modal">×</button></div><form id="api-form"><input id="api-id" type="hidden"><div class="form-grid"><div><label class="field">API 名称</label><input id="api-name" class="field" required placeholder="例如：Welcome"></div><div><label class="field">发件人</label><select id="api-sender" class="field" required></select></div><div><label class="field">显示名称</label><input id="api-sender-name" class="field" placeholder="例如：品牌名称"></div><div><label class="field">主题</label><input id="api-subject" class="field" placeholder="请输入邮件主题"></div><div><label class="field">邮件模板</label><select id="api-template" class="field"><option value="0">请选择邮件模板</option></select></div><div><label class="field">联系人分组</label><select id="api-group" class="field"><option value="0">不使用分组</option></select></div></div><div class="switch-row"><label><input id="api-active" type="checkbox" checked>启用 API</label><label><input id="api-can-read" type="checkbox">允许查信与提取验证码（GET /api/v1/mails、/api/v1/code）</label></div><div id="read-scope-row" class="hidden"><label class="field">允许读取的邮箱范围（留空仅限上方发件人邮箱；填 <code>*</code> 允许全站；支持 <code>*@域名</code> 或多个邮箱逗号分隔）</label><input id="api-read-mailboxes" class="field" placeholder="例如：* 或 *@example.com, support@example.org"></div><details class="advanced"><summary>高级功能</summary><div class="form-grid"><div><label class="field">IP 白名单</label><input id="api-ip" class="field" placeholder="例如：203.0.113.10, 203.0.113.0/24"></div><div><label class="field">过期时间</label><input id="api-expires" class="field" type="datetime-local"></div></div><div class="switch-row"><label><input id="api-unsubscribe" type="checkbox" checked>退订链接</label><label><input id="api-track-open" type="checkbox" checked>打开统计</label><label><input id="api-track-click" type="checkbox" checked>点击统计</label></div><div id="reset-key-row" class="switch-row hidden"><label><input id="api-reset-key" type="checkbox">保存时重置 API 密钥</label></div></details><div class="modal-actions"><button type="button" class="secondary" data-close="api-modal">取消</button><button type="submit" class="primary">保存</button></div></form><div id="new-secret" class="secret hidden"></div></div></div><div id="test-modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><h2>Test API</h2><button class="close" data-close="test-modal">×</button></div><label class="field">测试邮件</label><input id="test-recipient" class="field" type="email" placeholder="请输入测试邮箱"><label class="field">Command</label><pre id="test-command" class="command"></pre><div class="modal-actions"><button id="copy-command" type="button" class="secondary">复制命令</button><button id="send-test" type="button" class="primary">发送测试邮件</button></div><div id="test-result" class="test-result"></div></div></div><script>
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)],esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),apiRoot=location.pathname.replace(/\/marketing(?:\/manage)?\/?$/,'/');let rows=[],groups=[],templates=[],rawKeys={},activeTest=null,state={page:1,pageSize:10,total:0};
 async function api(path,options){const r=await fetch(apiRoot+path,options);const j=await r.json().catch(()=>({error:r.statusText}));if(!r.ok)throw Error(j.error||r.statusText);return j}
 function status(message,kind=''){const el=$('#status');el.textContent=message;el.className='status '+kind}
@@ -7294,7 +8496,7 @@ class Handler(BaseHTTPRequestHandler):
         proto = self.headers.get("X-Forwarded-Proto", "http").split(",", 1)[0].strip() or "http"
         fwd_host = self.headers.get("X-Forwarded-Host", "").split(",", 1)[0].strip()
         host = self.headers.get("Host", "127.0.0.1").strip()
-        if fwd_host and re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)*example\.com(?::\d+)?", fwd_host):
+        if fwd_host and re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)*qnns\.de(?::\d+)?", fwd_host):
             host = fwd_host
         prefix = self.headers.get("X-Forwarded-Prefix", "/mail-control").strip().rstrip("/") or "/mail-control"
         return f"{proto}://{host}{prefix}"
@@ -7481,6 +8683,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"config": deliverability_config(mask_secret=True)})
             elif parsed.path == "/api/deliverability/dns-check":
                 self.send_json(deliverability_health_report())
+            elif parsed.path == "/api/deliverability/dmarc-reports":
+                self.send_json(get_dmarc_analytics(
+                    days=query.get("days", ["30"])[0],
+                    domain_filter=query.get("domain", [""])[0],
+                    force_sync=query.get("force", ["0"])[0] == "1",
+                ))
             elif parsed.path == "/api/deliverability/suppressions":
                 self.send_json(list_suppressed_recipients(query.get("q", [""])[0]))
             elif parsed.path in {"/sent", "/sent/"}:
@@ -7834,6 +9042,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_marketing_db()
     start_archive_smtp_server()
+    start_outbound_guard_smtp_server()
     def _startup_warmup():
         MAIL_INDEX.sync(force=True)
         SENT_INDEX.sync(force=True)
@@ -7841,6 +9050,10 @@ def main():
             apply_deliverability_config(live_apply=True)
         except Exception:
             logging.exception("Deliverability startup apply failed")
+        try:
+            sync_dmarc_reports(force=False)
+        except Exception:
+            logging.exception("DMARC initial sync failed")
     threading.Thread(target=_startup_warmup, daemon=True, name="mail-index-warmup").start()
     threading.Thread(target=marketing_scheduler, daemon=True, name="mail-marketing-scheduler").start()
     server = ThreadingHTTPServer((CONFIG.bind, CONFIG.port), Handler)
