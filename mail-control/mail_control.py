@@ -9126,7 +9126,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.upload_event_id = None
         upload_slot = parsed.path in {"/api/custom-send", "/api/send", "/api/v1/send", "/api/v1/batch-send"}
-        if upload_slot and not UPLOAD_SLOTS.acquire(blocking=False):
+        if upload_slot and not UPLOAD_SLOTS.acquire(timeout=12):
             self.send_json({"error": "当前有附件正在处理，请稍后重试"}, HTTPStatus.SERVICE_UNAVAILABLE)
             return
         try:
