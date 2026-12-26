@@ -2390,7 +2390,7 @@ def api_v1_delivery_status(payload, api_key):
                     statuses[mid.strip("<>")] = info
         since_15m = time.time() - 900
         recent_rows = db.execute(
-            "SELECT delivery_status, dsn, status_detail FROM sent_messages WHERE sent_at >= ? ORDER BY sent_at DESC LIMIT 300",
+            "SELECT delivery_status, dsn, status_detail, sender FROM sent_messages WHERE sent_at >= ? ORDER BY sent_at DESC LIMIT 300",
             (since_15m,),
         ).fetchall()
     finally:
@@ -2399,7 +2399,8 @@ def api_v1_delivery_status(payload, api_key):
     r_deferred = 0
     r_policy_5xx = 0
     r_hard_bounce = 0
-    for st, dsn, det in recent_rows:
+    dom_freq_limited = {}
+    for st, dsn, det, snd in recent_rows:
         st_l = str(st or "").lower()
         det_s = str(det or "")
         if st_l == "deferred":
@@ -2407,6 +2408,10 @@ def api_v1_delivery_status(payload, api_key):
         elif st_l == "bounced":
             if is_hard_bounce(dsn, det_s):
                 r_hard_bounce += 1
+            elif "domain frequency limited" in det_s.lower():
+                s_low = str(snd or "").strip().lower()
+                s_dom = s_low.rsplit("@", 1)[-1] if "@" in s_low else "unknown"
+                dom_freq_limited[s_dom] = dom_freq_limited.get(s_dom, 0) + 1
             elif POLICY_BLOCK_EXCLUDE_RE.search(det_s):
                 r_policy_5xx += 1
     return {
@@ -2418,6 +2423,7 @@ def api_v1_delivery_status(payload, api_key):
             "deferred_ratio": round(r_deferred / r_total, 4) if r_total else 0.0,
             "hard_bounce": r_hard_bounce,
             "policy_5xx": r_policy_5xx,
+            "domain_freq_limited_domains": dom_freq_limited,
         },
     }
 
