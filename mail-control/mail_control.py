@@ -2216,8 +2216,10 @@ def _api_payload_for_recipient(payload, api_key, recipient, log_id, public_url):
     item["subject"] = _template_values(str(payload.get("subject") or api_key["subject"] or (template["subject"] if template else "")), contact)
     item["text"] = _template_values(str(payload.get("text") or (template["text_body"] if template else "")), contact)
     item["html"] = _template_values(str(payload.get("html") or (template["html_body"] if template else "")), contact)
+    eff_open = bool(payload["track_open"]) if "track_open" in payload else bool(api_key["track_open"])
+    eff_click = bool(payload["track_click"]) if "track_click" in payload else bool(api_key["track_click"])
     if item["html"] and log_id:
-        item["html"] = _tracked_api_html(item["html"], log_id, public_url, api_key["track_open"], api_key["track_click"])
+        item["html"] = _tracked_api_html(item["html"], log_id, public_url, eff_open, eff_click)
     item["to"] = address
     item.setdefault("unsubscribe", bool(api_key["unsubscribe"]))
     item["public_url"] = public_url or CONFIG.public_url
@@ -2241,15 +2243,22 @@ def send_api_message(payload, api_key, public_url=""):
     if len(recipients) > MAX_BATCH_ACCOUNTS:
         raise ValueError(f"一次最多发送 {MAX_BATCH_ACCOUNTS} 个收件人")
     sender = str(payload.get("from") or api_key["sender"] or "").strip().lower()
+    allow_unlisted = False
     if sender not in mailboxes():
-        raise ValueError("发件人必须是当前 Mailu 中已启用的邮箱")
+        if "@" not in sender:
+            raise ValueError("发件人必须是当前 Mailu 中已启用邮箱或已托管域名的合法前缀")
+        _sprefix, _sdom = sender.rsplit("@", 1)
+        _hosted = {d["name"].lower() for d in list_domains()}
+        if _sdom not in _hosted or len(_sprefix) > 64 or not CUSTOM_LOCAL_RE.fullmatch(_sprefix):
+            raise ValueError("发件人必须是当前 Mailu 中已启用邮箱或已托管域名的合法前缀")
+        allow_unlisted = True
     results = []
     for recipient in recipients:
         address = str(recipient.get("email") if isinstance(recipient, dict) else recipient).strip().lower()
         log_id = log_marketing_send(api_key["id"], None, address, sender, str(payload.get("subject") or api_key["subject"] or ""), "pending")
         item = _api_payload_for_recipient(payload, api_key, recipient, log_id, public_url)
         try:
-            result = send_message(item)
+            result = send_message(item, allow_unlisted_sender=allow_unlisted)
             message_id = result.get("message_id", "")
             update_marketing_send(log_id, "sent", message_id=message_id, subject=item.get("subject", ""))
             results.append({"recipient": address, "sent": True, "message_id": message_id, "log_id": log_id})
@@ -2264,6 +2273,152 @@ def send_api_message(payload, api_key, public_url=""):
         "sent": sum(1 for item in results if item.get("sent")),
         "failed": sum(1 for item in results if not item.get("sent")),
         "results": results,
+    }
+
+
+# --- MassMail Panel Integration API v1 Helpers ---
+_LAST_DELIV_API_SYNC = 0.0
+
+def api_v1_get_meta(api_key):
+    cfg = deliverability_config(mask_secret=True)
+    doms = [d["name"] for d in list_domains()]
+    SENT_INDEX._ensure_ready()
+    db = SENT_INDEX._connect()
+    try:
+        sup_cnt = int(db.execute("SELECT COUNT(*) FROM suppressed_recipients").fetchone()[0] or 0)
+        today_start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+        today_sent = int(db.execute("SELECT COUNT(*) FROM sent_messages WHERE sent_at >= ?", (today_start,)).fetchone()[0] or 0)
+        since_15m = time.time() - 900
+        recent_rows = db.execute(
+            "SELECT delivery_status, COUNT(*) FROM sent_messages WHERE sent_at >= ? GROUP BY delivery_status",
+            (since_15m,),
+        ).fetchall()
+    finally:
+        db.close()
+    recent_map = {str(r[0]): int(r[1]) for r in recent_rows}
+    default_pool = []
+    for d in doms[:4]:
+        default_pool.append(f"notice@{d}")
+        default_pool.append(f"notices@{d}")
+    return {
+        "ok": True,
+        "domains": doms,
+        "default_sender_pool": default_pool,
+        "deliverability": {
+            "turtle_domains": cfg.get("turtle_domains", []),
+            "turtle_concurrency": cfg.get("turtle_concurrency", 2),
+            "turtle_rate_delay_sec": cfg.get("turtle_rate_delay_sec", 4),
+            "polite_domains": cfg.get("polite_domains", []),
+            "polite_concurrency": cfg.get("polite_concurrency", 4),
+            "polite_rate_delay_sec": cfg.get("polite_rate_delay_sec", 1),
+            "daily_quota": cfg.get("daily_quota", 1500),
+            "today_sent": today_sent,
+            "relay_enabled": bool(cfg.get("relay_enabled")),
+            "relay_domains": cfg.get("relay_domains", []),
+            "relay_as_fallback": bool(cfg.get("relay_as_fallback")),
+            "otp_sender_email": cfg.get("otp_sender_email", ""),
+            "auto_suppress_bounces": bool(cfg.get("auto_suppress_bounces", True)),
+        },
+        "suppressed_count": sup_cnt,
+        "recent_15m": recent_map,
+    }
+
+
+def api_v1_list_suppressions(api_key, limit=10000):
+    SENT_INDEX._ensure_ready()
+    db = SENT_INDEX._connect()
+    try:
+        rows = db.execute(
+            "SELECT email, source, reason, updated_at FROM suppressed_recipients ORDER BY updated_at DESC LIMIT ?",
+            (min(20000, max(1, int(limit or 10000))),),
+        ).fetchall()
+        total = int(db.execute("SELECT COUNT(*) FROM suppressed_recipients").fetchone()[0] or 0)
+    finally:
+        db.close()
+    return {
+        "ok": True,
+        "total": total,
+        "emails": [str(r[0]).lower() for r in rows if r[0]],
+        "items": [{"email": str(r[0]).lower(), "source": str(r[1]), "reason": str(r[2])[:200]} for r in rows[:500]],
+    }
+
+
+def api_v1_delivery_status(payload, api_key):
+    global _LAST_DELIV_API_SYNC
+    mids_raw = payload.get("message_ids") or []
+    if not isinstance(mids_raw, list):
+        raise ValueError("message_ids 必须为数组")
+    now = time.monotonic()
+    if now - _LAST_DELIV_API_SYNC >= 5.0:
+        try:
+            SENT_INDEX.sync_postfix_logs(tail=6000)
+        except Exception:
+            pass
+        _LAST_DELIV_API_SYNC = now
+    clean_mids = []
+    for m in mids_raw[:500]:
+        s = str(m or "").strip()
+        if s:
+            clean_mids.append(s)
+            if not s.startswith("<"):
+                clean_mids.append("<" + s + ">")
+            else:
+                clean_mids.append(s.strip("<>"))
+    clean_mids = list(dict.fromkeys(clean_mids))
+    statuses = {}
+    SENT_INDEX._ensure_ready()
+    db = SENT_INDEX._connect()
+    try:
+        if clean_mids:
+            for i in range(0, len(clean_mids), 200):
+                chunk = clean_mids[i:i+200]
+                ph = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    f"SELECT message_id, delivery_status, dsn, status_detail, relay, sent_at FROM sent_messages WHERE message_id IN ({ph})",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    mid = str(r[0] or "")
+                    info = {
+                        "status": str(r[1] or "archived"),
+                        "dsn": str(r[2] or ""),
+                        "detail": str(r[3] or "")[:300],
+                        "relay": str(r[4] or ""),
+                        "sent_at": float(r[5] or 0),
+                    }
+                    statuses[mid] = info
+                    statuses[mid.strip("<>")] = info
+        since_15m = time.time() - 900
+        recent_rows = db.execute(
+            "SELECT delivery_status, dsn, status_detail FROM sent_messages WHERE sent_at >= ? ORDER BY sent_at DESC LIMIT 300",
+            (since_15m,),
+        ).fetchall()
+    finally:
+        db.close()
+    r_total = len(recent_rows)
+    r_deferred = 0
+    r_policy_5xx = 0
+    r_hard_bounce = 0
+    for st, dsn, det in recent_rows:
+        st_l = str(st or "").lower()
+        det_s = str(det or "")
+        if st_l == "deferred":
+            r_deferred += 1
+        elif st_l == "bounced":
+            if is_hard_bounce(dsn, det_s):
+                r_hard_bounce += 1
+            elif POLICY_BLOCK_EXCLUDE_RE.search(det_s):
+                r_policy_5xx += 1
+    return {
+        "ok": True,
+        "statuses": statuses,
+        "health_15m": {
+            "total": r_total,
+            "deferred": r_deferred,
+            "deferred_ratio": round(r_deferred / r_total, 4) if r_total else 0.0,
+            "hard_bounce": r_hard_bounce,
+            "policy_5xx": r_policy_5xx,
+        },
     }
 
 
@@ -4568,10 +4723,10 @@ DELIVERABILITY_DEFAULTS = {
     "ipv4_only": True,
     "strip_internal_headers": True,
     "rewrite_swift_msgid": True,
-    "swift_msgid_domain": "example.com",
+    "swift_msgid_domain": "qnns.de",
     "otp_rewrite_enabled": True,
-    "otp_source_domains": ["example.com"],
-    "otp_sender_email": "auth@example.com",
+    "otp_source_domains": ["qnns.de"],
+    "otp_sender_email": "auth@qnns.de",
     "otp_subject_keywords": [
         "验证码", "驗證碼", "注册", "註冊", "忘记密码", "忘記密碼",
         "找回密码", "找回密碼", "重置密码", "重置密碼", "登录验证",
@@ -4605,7 +4760,7 @@ DELIVERABILITY_DEFAULTS = {
     "relay_from": "",
     "relay_preserve_reply_to": True,
     "relay_as_fallback": True,
-    "dmarc_rua_email": "dmarc@example.com",
+    "dmarc_rua_email": "dmarc@qnns.de",
 }
 
 HARD_BOUNCE_DSN_SET = {"5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.6", "5.2.1"}
@@ -4664,7 +4819,7 @@ def verify_unsubscribe_token(email_addr, token):
 
 def unsubscribe_url(email_addr, public_url=""):
     norm = str(email_addr or "").strip().lower()
-    base = str(public_url or CONFIG.public_url or "https://mail.example.com/mail-control").rstrip("/")
+    base = str(public_url or CONFIG.public_url or "https://mail.qnns.de/mail-control").rstrip("/")
     tok = unsubscribe_token(norm)
     return f"{base}/unsubscribe?e={urllib.parse.quote(norm, safe='')}&t={tok}"
 
@@ -4821,7 +4976,7 @@ def _validate_deliverability_payload(payload, current):
     if cfg["relay_enabled"] and not cfg["relay_host"]:
         raise ValueError("启用外部 SMTP 中继时，请填写 SMTP 主机地址")
     if cfg["otp_rewrite_enabled"] and not cfg.get("otp_sender_email"):
-        raise ValueError("启用验证码智能发件转换时，请填写目标专用发件邮箱（如 auth@example.com）")
+        raise ValueError("启用验证码智能发件转换时，请填写目标专用发件邮箱（如 auth@qnns.de）")
     return cfg
 
 
@@ -4974,7 +5129,7 @@ def transform_outbound_raw_message(raw_bytes, mail_from="", rcpts=None, cfg=None
     add_reply_to = ""
     add_orig_reply_to = ""
 
-    # 1. Smart OTP / Registration / Password-Reset Sender Rewrite (*@example.com -> auth@example.com)
+    # 1. Smart OTP / Registration / Password-Reset Sender Rewrite (*@qnns.de -> auth@qnns.de)
     otp_target = str(cfg.get("otp_sender_email") or "").strip().lower()
     otp_src_doms = {d.lower() for d in (cfg.get("otp_source_domains") or [])}
     if (
@@ -5009,7 +5164,7 @@ def transform_outbound_raw_message(raw_bytes, mail_from="", rcpts=None, cfg=None
 
     # 3. Pre-DKIM @swift.generated Message-ID normalization
     rewrite_swift = bool(cfg.get("rewrite_swift_msgid", True))
-    swift_dom = (new_hdr_sender.rsplit("@", 1)[-1] if "@" in new_hdr_sender else "") or str(cfg.get("swift_msgid_domain") or "example.com")
+    swift_dom = (new_hdr_sender.rsplit("@", 1)[-1] if "@" in new_hdr_sender else "") or str(cfg.get("swift_msgid_domain") or "qnns.de")
 
     raw_lines = hdr_bytes.split(line_end)
     logical_headers = []
@@ -5107,7 +5262,7 @@ def reinject_to_postfix_10026(raw_bytes, mail_from, rcpts):
 
 class _OutboundGuardSMTPHandler(socketserver.StreamRequestHandler):
     """Pre-DKIM Postfix content_filter listener on 172.20.0.1:18083.
-    Rewrites *@example.com OTP/registration/password-reset senders to auth@example.com,
+    Rewrites *@qnns.de OTP/registration/password-reset senders to auth@qnns.de,
     preserves Reply-To across external relays, and re-injects into mailu-smtp-1:10026 for DKIM signing."""
 
     ADDR_IN_BRACKETS_RE = re.compile(r"<([^<>]*)>")
@@ -5374,15 +5529,15 @@ def apply_deliverability_config(cfg=None, live_apply=True):
             return cfg
         local_domains = _local_hosted_domains()
 
-        # Provision auth@example.com (OTP dedicated sender) & dmarc@example.com (DMARC report receiver) aliases automatically
-        otp_sender = str(cfg.get("otp_sender_email") or "auth@example.com").strip().lower()
+        # Provision auth@qnns.de (OTP dedicated sender) & dmarc@qnns.de (DMARC report receiver) aliases automatically
+        otp_sender = str(cfg.get("otp_sender_email") or "auth@qnns.de").strip().lower()
         if cfg.get("otp_rewrite_enabled", True) and EMAIL_RE.fullmatch(otp_sender):
             otp_dom = otp_sender.rsplit("@", 1)[-1]
-            dest = f"support@{otp_dom}" if f"support@{otp_dom}" in mailboxes() else "admin@example.com"
+            dest = f"support@{otp_dom}" if f"support@{otp_dom}" in mailboxes() else "admin@qnns.de"
             _ensure_mailu_alias(otp_sender, dest, comment="验证码与账号安全专用发件地址")
-        rua_addr = str(cfg.get("dmarc_rua_email") or "dmarc@example.com").strip().lower()
+        rua_addr = str(cfg.get("dmarc_rua_email") or "dmarc@qnns.de").strip().lower()
         if EMAIL_RE.fullmatch(rua_addr):
-            _ensure_mailu_alias(rua_addr, "admin@example.com", comment="DMARC 聚合报表接收地址")
+            _ensure_mailu_alias(rua_addr, "admin@qnns.de", comment="DMARC 聚合报表接收地址")
 
         # 1. Header cleanup map (outbound smtp_header_checks: DKIM-safe)
         cleanup_lines = [
@@ -5400,7 +5555,7 @@ def apply_deliverability_config(cfg=None, live_apply=True):
 
         # 1b. Pre-DKIM cleanup/outclean @swift.generated Message-ID rewrite
         rewrite_swift = bool(cfg.get("rewrite_swift_msgid", True))
-        swift_dom = str(cfg.get("swift_msgid_domain") or "example.com").strip().lower() or "example.com"
+        swift_dom = str(cfg.get("swift_msgid_domain") or "qnns.de").strip().lower() or "qnns.de"
         swift_rule = rf"/^Message-ID:\s*<([^@>\s]+)@swift\.generated>/i REPLACE Message-ID: <$1@{swift_dom}>"
         swift_lines = ["# Managed by Mail Control Deliverability Guard"]
         if rewrite_swift:
@@ -5990,7 +6145,7 @@ def sync_dmarc_reports(force=False):
         candidate_files = []
         seen_paths = set()
         cfg = deliverability_config()
-        scan_boxes = {"admin@example.com", str(cfg.get("dmarc_rua_email") or "dmarc@example.com").lower()}
+        scan_boxes = {"admin@qnns.de", str(cfg.get("dmarc_rua_email") or "dmarc@qnns.de").lower()}
         for d in _local_hosted_domains():
             scan_boxes.add(f"admin@{d}")
             scan_boxes.add(f"dmarc@{d}")
@@ -6210,7 +6365,7 @@ def get_dmarc_analytics(days=30, domain_filter="", force_sync=False):
             "spf_domain": spf_d,
         })
 
-    rua_email = str(cfg.get("dmarc_rua_email") or "dmarc@example.com")
+    rua_email = str(cfg.get("dmarc_rua_email") or "dmarc@qnns.de")
     effective_pass_rate = _pct(own_pass, own_total) if own_total > 0 else _pct(pass_msgs, total_msgs)
     return {
         "days": days_clamped,
@@ -6331,10 +6486,10 @@ def _mailu_hostname():
                         return first
         except OSError:
             pass
-    return "mail.example.com"
+    return "postal.qnns.de"
 
 
-def _check_single_domain_dns(domain, mail_host, ipv4, rua_email="dmarc@example.com"):
+def _check_single_domain_dns(domain, mail_host, ipv4, rua_email="dmarc@qnns.de"):
     mx_lines = _dig_short("MX", domain)
     txt_lines = _join_txt_records(_dig_short("TXT", domain))
     dkim_lines = _join_txt_records(_dig_short("TXT", f"dkim._domainkey.{domain}"))
@@ -6449,7 +6604,7 @@ def deliverability_single_domain_dns(domain_name):
     cfg = deliverability_config(mask_secret=True)
     mail_host = _mailu_hostname()
     ipv4 = _detect_outbound_ipv4()
-    rua_email = str(cfg.get("dmarc_rua_email") or "dmarc@example.com")
+    rua_email = str(cfg.get("dmarc_rua_email") or "dmarc@qnns.de")
     return {
         "hostname": mail_host,
         "ipv4": ipv4,
@@ -6479,7 +6634,7 @@ def deliverability_health_report():
     ipv4 = _detect_outbound_ipv4()
     ptr_records = [p.rstrip(".") for p in _dig_short("-x", ipv4)] if ipv4 else []
     ptr_ok = any(p.lower() == mail_host.lower() for p in ptr_records)
-    rua_email = str(cfg.get("dmarc_rua_email") or "dmarc@example.com")
+    rua_email = str(cfg.get("dmarc_rua_email") or "dmarc@qnns.de")
 
     domains = [d["name"] for d in list_domains()]
     domain_results = []
@@ -6569,7 +6724,7 @@ def deliverability_health_report():
             "ipv4_locked": postfix_proto == "ipv4",
             "swift_rewrite_active": swift_rewrite_active,
             "otp_rewrite_active": bool(cfg.get("otp_rewrite_enabled", True)),
-            "otp_sender_email": cfg.get("otp_sender_email", "auth@example.com"),
+            "otp_sender_email": cfg.get("otp_sender_email", "auth@qnns.de"),
             "fallback_active": fallback_active,
         },
         "stats_24h": {
@@ -7579,7 +7734,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
 
 <div id="swift-alert" class="alert-card hidden">
   <strong>检测到业务发信携带 <code>@swift.generated</code> 默认 Message-ID（近 7 天 <b id="swift-count">0</b> 封）</strong>
-  建议勾选下方「自动修复 <code>@swift.generated</code> 邮件头」，Postfix 会在 Rspamd 执行 DKIM 签名前自动改写为规范的 <code>@example.com</code>，无需修改 v2board 代码且保持 DKIM=PASS。
+  建议勾选下方「自动修复 <code>@swift.generated</code> 邮件头」，Postfix 会在 Rspamd 执行 DKIM 签名前自动改写为规范的 <code>@qnns.de</code>，无需修改 v2board 代码且保持 DKIM=PASS。
 </div>
 
 <section class="panel">
@@ -7620,8 +7775,8 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
   <div class="dmarc-guide">
     <div>
       <b>DNS 手动添加指引（主机记录 <code>_dmarc</code>，类型 <code>TXT</code>）：</b>
-      <code id="dmarc-rec-txt">v=DMARC1; p=reject; rua=mailto:dmarc@example.com; adkim=r; aspf=r</code>
-      <span class="muted" style="margin-left:6px">（系统已自动创建 <code>dmarc@example.com</code> 别名并同时兼容历史 <code>admin@example.com</code> 报表）</span>
+      <code id="dmarc-rec-txt">v=DMARC1; p=reject; rua=mailto:dmarc@qnns.de; adkim=r; aspf=r</code>
+      <span class="muted" style="margin-left:6px">（系统已自动创建 <code>dmarc@qnns.de</code> 别名并同时兼容历史 <code>admin@qnns.de</code> 报表）</span>
     </div>
     <button id="btn-copy-dmarc" type="button" class="secondary small">复制 TXT 记录</button>
   </div>
@@ -7655,16 +7810,16 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
 
       <h3 style="margin:4px 0 10px">注册 / 忘记密码 / 验证码智能发件身份转换（免改 v2board 代码，DKIM=PASS）</h3>
       <div class="switches" style="border-bottom:0;padding-bottom:4px;margin-bottom:8px">
-        <label style="grid-column:1/-1"><input id="cfg-otp-enabled" type="checkbox"><div><b>启用 `*@指定域` 验证码与账号安全信发件人自动分离</b><small>当业务系统使用 `support@example.com` 发送注册/找回密码/验证码邮件时，在 DKIM 签名前自动转换为专用 `auth@example.com` 并保留原 `Reply-To`，与到期提醒邮件彻底隔离信誉</small></div></label>
+        <label style="grid-column:1/-1"><input id="cfg-otp-enabled" type="checkbox"><div><b>启用 `*@指定域` 验证码与账号安全信发件人自动分离</b><small>当业务系统使用 `support@qnns.de` 发送注册/找回密码/验证码邮件时，在 DKIM 签名前自动转换为专用 `auth@qnns.de` 并保留原 `Reply-To`，与到期提醒邮件彻底隔离信誉</small></div></label>
       </div>
       <div class="field-grid" style="margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--line)">
         <div>
           <label for="cfg-otp-domains">触发转换的原发件域名（匹配 `*@域名`）</label>
-          <input id="cfg-otp-domains" placeholder="例如 example.com">
+          <input id="cfg-otp-domains" placeholder="例如 qnns.de">
         </div>
         <div>
           <label for="cfg-otp-sender">转换后的验证码专用发件邮箱</label>
-          <input id="cfg-otp-sender" type="email" placeholder="例如 auth@example.com">
+          <input id="cfg-otp-sender" type="email" placeholder="例如 auth@qnns.de">
         </div>
         <div class="full">
           <label for="cfg-otp-keywords">注册 / 忘记密码 / 验证码识别主题词（逗号分隔，命中任一词即走专用发件号）</label>
@@ -7675,7 +7830,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       <div class="field-grid">
         <div>
           <label for="cfg-swift-domain">Message-ID 替换目标域名</label>
-          <input id="cfg-swift-domain" placeholder="例如 example.com">
+          <input id="cfg-swift-domain" placeholder="例如 qnns.de">
         </div>
         <div>
           <label for="cfg-daily-quota">每日发信参考配额（封/天）</label>
@@ -7710,7 +7865,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       <h3 style="margin:20px 0 10px;padding-top:14px;border-top:1px solid var(--line)">智能外部 SMTP 分流中继与 4xx 兜底（解决微软 S3150 封锁 & 频控秒级补发）</h3>
       <div class="switches" style="border-bottom:0;padding-bottom:4px;margin-bottom:8px">
         <label style="grid-column:1/-1"><input id="cfg-relay-enabled" type="checkbox"><div><b>启用外部 SMTP 中继分流</b><small>将指定难投递域（如 `outlook.com, hotmail.com, live.com`）交由 Resend / SES 投递，其余域继续本机 25 端口免费直发</small></div></label>
-        <label><input id="cfg-relay-replyto" type="checkbox"><div><b>自动保留原发件箱 `Reply-To`</b><small>重写为 `support@relay.example.com` 发信时自动注入原邮箱 `Reply-To`，用户点回复仍回到你本机收件箱</small></div></label>
+        <label><input id="cfg-relay-replyto" type="checkbox"><div><b>自动保留原发件箱 `Reply-To`</b><small>重写为 `support@qnno.de` 发信时自动注入原邮箱 `Reply-To`，用户点回复仍回到你本机收件箱</small></div></label>
         <label><input id="cfg-relay-fallback" type="checkbox"><div><b>启用本机直发 4xx 临时受阻自动兜底</b><small>当本机 25 端口直发 QQ/Gmail 偶遇 `421/450` 临时限流时自动切走外部中继秒级补发</small></div></label>
       </div>
       <div class="field-grid">
@@ -7742,12 +7897,12 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
           <input id="cfg-relay-pw" type="password" autocomplete="new-password" placeholder="未修改可留原值">
         </div>
         <div>
-          <label for="cfg-relay-from">中继发件人重写邮箱（如 <code>support@relay.example.com</code>）</label>
-          <input id="cfg-relay-from" type="email" placeholder="例如 support@relay.example.com">
+          <label for="cfg-relay-from">中继发件人重写邮箱（如 <code>support@qnno.de</code>）</label>
+          <input id="cfg-relay-from" type="email" placeholder="例如 support@qnno.de">
         </div>
         <div>
           <label for="cfg-dmarc-rua">DMARC 聚合报表接收邮箱（自动建别名）</label>
-          <input id="cfg-dmarc-rua" type="email" placeholder="例如 dmarc@example.com">
+          <input id="cfg-dmarc-rua" type="email" placeholder="例如 dmarc@qnns.de">
         </div>
       </div>
       <div class="toolbar" style="margin-top:16px">
@@ -7824,7 +7979,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       $('#st-proto').innerHTML=
         (protoOk?'<span class="badge ok">纯 IPv4</span>':'<span class="badge warn">双栈</span>')+
         (ptrOk?'<span class="badge ok">PTR 正常</span>':'<span class="badge error">PTR 异常</span>')+
-        (otpOk?`<span class="badge ok" title="注册与验证码自动转换发件人">验证码专号: ${esc(h.postfix?.otp_sender_email||'auth@example.com')}</span>`:'')+
+        (otpOk?`<span class="badge ok" title="注册与验证码自动转换发件人">验证码专号: ${esc(h.postfix?.otp_sender_email||'auth@qnns.de')}</span>`:'')+
         (fbOk?'<span class="badge info">4xx 兜底已开启</span>':'');
       const pv=h.today?.providers||{};
       $('#pv-qq').textContent=`QQ / Foxmail：${pv.qq||0}`;
@@ -7920,10 +8075,10 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
     $('#cfg-ipv4').checked=!!c.ipv4_only;
     $('#cfg-headers').checked=!!c.strip_internal_headers;
     $('#cfg-swift').checked=c.rewrite_swift_msgid!==false;
-    $('#cfg-swift-domain').value=c.swift_msgid_domain||'example.com';
+    $('#cfg-swift-domain').value=c.swift_msgid_domain||'qnns.de';
     $('#cfg-otp-enabled').checked=c.otp_rewrite_enabled!==false;
-    $('#cfg-otp-domains').value=(c.otp_source_domains||['example.com']).join(', ');
-    $('#cfg-otp-sender').value=c.otp_sender_email||'auth@example.com';
+    $('#cfg-otp-domains').value=(c.otp_source_domains||['qnns.de']).join(', ');
+    $('#cfg-otp-sender').value=c.otp_sender_email||'auth@qnns.de';
     $('#cfg-otp-keywords').value=(c.otp_subject_keywords||[]).join(', ');
     $('#cfg-daily-quota').value=c.daily_quota??500;
     $('#cfg-ratelimit').checked=!!c.rate_limit_enabled;
@@ -7944,7 +8099,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
     $('#cfg-relay-user').value=c.relay_user||'';
     $('#cfg-relay-pw').value=c.relay_password||'';
     $('#cfg-relay-from').value=c.relay_from||'';
-    $('#cfg-dmarc-rua').value=c.dmarc_rua_email||'dmarc@example.com';
+    $('#cfg-dmarc-rua').value=c.dmarc_rua_email||'dmarc@qnns.de';
   }
 
   function readConfigForm(){
@@ -7952,10 +8107,10 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       ipv4_only:$('#cfg-ipv4').checked,
       strip_internal_headers:$('#cfg-headers').checked,
       rewrite_swift_msgid:$('#cfg-swift').checked,
-      swift_msgid_domain:$('#cfg-swift-domain').value.trim()||'example.com',
+      swift_msgid_domain:$('#cfg-swift-domain').value.trim()||'qnns.de',
       otp_rewrite_enabled:$('#cfg-otp-enabled').checked,
       otp_source_domains:$('#cfg-otp-domains').value,
-      otp_sender_email:$('#cfg-otp-sender').value.trim()||'auth@example.com',
+      otp_sender_email:$('#cfg-otp-sender').value.trim()||'auth@qnns.de',
       otp_subject_keywords:$('#cfg-otp-keywords').value,
       daily_quota:Number($('#cfg-daily-quota').value||500),
       rate_limit_enabled:$('#cfg-ratelimit').checked,
@@ -7976,7 +8131,7 @@ html[data-theme="dark"] .badge.info{background:rgba(91,138,245,.18);color:#7aa2f
       relay_user:$('#cfg-relay-user').value.trim(),
       relay_password:$('#cfg-relay-pw').value,
       relay_from:$('#cfg-relay-from').value.trim(),
-      dmarc_rua_email:$('#cfg-dmarc-rua').value.trim()||'dmarc@example.com'
+      dmarc_rua_email:$('#cfg-dmarc-rua').value.trim()||'dmarc@qnns.de'
     };
   }
 
@@ -8079,7 +8234,7 @@ SENT_HTML = r"""<!doctype html>
 :root{--ink:#17212b;--muted:#637381;--line:#d9e1e8;--accent:#1677a8;--danger:#b42318}*{box-sizing:border-box}body{margin:0;background:#f5f7f9;color:var(--ink);font:14px system-ui,sans-serif}header{padding:18px 24px;background:#27333e;color:#fff}header a{color:#d8edf7;text-decoration:none}h1{font-size:20px;margin:10px 0 0}main{max-width:1500px;margin:24px auto;padding:0 16px}.panel{background:#fff;border:1px solid var(--line);border-radius:6px;padding:18px;margin-bottom:16px}.fields{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:12px}label{display:block;color:var(--muted);margin-bottom:6px}input,select{width:100%;padding:9px;border:1px solid #b9c7d2;border-radius:4px;font:inherit}button{padding:9px 14px;border:0;border-radius:4px;background:var(--accent);color:#fff;cursor:pointer}button.secondary{background:#64748b}button.danger{background:var(--danger)}button:disabled{opacity:.5;cursor:default}.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}.toolbar input{width:auto}.muted{color:var(--muted)}.error{color:var(--danger)}.scroll{overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:10px 8px;overflow-wrap:anywhere}th{white-space:nowrap;color:var(--muted)}td input,th input{width:auto}td button.link{background:none;color:var(--accent);padding:0;text-align:left;font:inherit}td small{display:block;margin-top:5px;color:var(--muted)}.empty{padding:30px;text-align:center;color:var(--muted)}dialog{width:min(1100px,95vw);max-height:92vh;border:1px solid var(--line);border-radius:8px;padding:20px}dialog::backdrop{background:#0006}.modal-head{display:flex;justify-content:space-between;gap:12px}.modal-head h2{margin:0;font-size:18px;overflow-wrap:anywhere}.message-frame{width:100%;height:52vh;border:1px solid var(--line);margin-top:16px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:52vh;overflow:auto;background:#f5f7f9;padding:14px}.hidden{display:none}.meta{overflow-wrap:anywhere;margin:12px 0;color:var(--muted)}@media(max-width:800px){.fields{grid-template-columns:1fr 1fr}main{margin:12px auto;padding:0 10px}}@media(max-width:480px){.fields{grid-template-columns:1fr}}
 .keyword-search{display:grid;grid-template-columns:135px minmax(0,1fr);gap:8px}.query-progress{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:12px;min-height:24px;font-size:12px;color:var(--accent)}.query-progress[hidden]{display:none}.query-progress progress{width:140px;max-width:40%;height:7px;accent-color:var(--accent)}.query-progress small{color:var(--muted)}@media(max-width:480px){.keyword-search{grid-template-columns:1fr}.query-progress progress{width:100px}}
 </style></head><body><header><a href="../">← 邮件控制</a><h1>发送邮件查询</h1></header><main>
-<section class="panel"><div class="fields"><div><label for="domain">发件域名</label><select id="domain"><option value="">全站所有域名</option></select></div><div><label for="prefix">发件前缀（配合域名）</label><input id="prefix" placeholder="例如 support"></div><div><label for="sender">完整发件邮箱</label><input id="sender" placeholder="例如 support@example.org"></div><div><label for="recipient">收件人</label><input id="recipient" placeholder="输入收件人邮箱关键词"></div><div><label for="status-filter">投递状态</label><select id="status-filter"><option value="all">全部状态</option><option value="sent">已送达</option><option value="archived">已归档</option><option value="deferred">延迟重试</option><option value="bounced">退信失败</option><option value="suppressed">护航拦截</option></select></div><div><label for="query">关键词</label><div class="keyword-search"><select id="search-field" aria-label="关键词匹配范围"><option value="all">全部（含正文）</option><option value="subject">仅主题</option><option value="body">仅正文</option><option value="sender">仅发件人</option><option value="recipient">仅收件人</option></select><input id="query" placeholder="输入主题、正文或收件人关键词"></div></div><div><label for="date-from">开始日期</label><input id="date-from" type="date"></div><div><label for="date-to">结束日期</label><input id="date-to" type="date"></div><div><label for="has-attachments">附件筛选</label><select id="has-attachments"><option value="">全部邮件</option><option value="1">仅含附件</option><option value="0">不含附件</option></select></div></div><div class="toolbar"><button id="search">查询</button><button id="reset" class="secondary">重置</button><button id="refresh" class="secondary">刷新</button><label style="margin:0"><input id="auto" type="checkbox" checked><span id="auto-label">每 5 秒自动刷新</span></label></div><div id="query-progress" class="query-progress" role="status" aria-live="polite" hidden><progress id="query-progress-bar" aria-label="查询进行中"></progress><span id="query-progress-text">正在查询发件记录…</span><small id="query-progress-elapsed"></small></div><p class="muted">统一查看全站发出的所有邮件（含 SMTP、网页邮箱、v2board/外部系统、自定义发件、营销与发件 API），不限于本地 .Sent 文件夹；新发邮件自动完整归档正文与附件，并关联 Postfix 真实投递状态。</p></section>
+<section class="panel"><div class="fields"><div><label for="domain">发件域名</label><select id="domain"><option value="">全站所有域名</option></select></div><div><label for="prefix">发件前缀（配合域名）</label><input id="prefix" placeholder="例如 support"></div><div><label for="sender">完整发件邮箱</label><input id="sender" placeholder="例如 support@665321.xyz"></div><div><label for="recipient">收件人</label><input id="recipient" placeholder="输入收件人邮箱关键词"></div><div><label for="status-filter">投递状态</label><select id="status-filter"><option value="all">全部状态</option><option value="sent">已送达</option><option value="archived">已归档</option><option value="deferred">延迟重试</option><option value="bounced">退信失败</option><option value="suppressed">护航拦截</option></select></div><div><label for="query">关键词</label><div class="keyword-search"><select id="search-field" aria-label="关键词匹配范围"><option value="all">全部（含正文）</option><option value="subject">仅主题</option><option value="body">仅正文</option><option value="sender">仅发件人</option><option value="recipient">仅收件人</option></select><input id="query" placeholder="输入主题、正文或收件人关键词"></div></div><div><label for="date-from">开始日期</label><input id="date-from" type="date"></div><div><label for="date-to">结束日期</label><input id="date-to" type="date"></div><div><label for="has-attachments">附件筛选</label><select id="has-attachments"><option value="">全部邮件</option><option value="1">仅含附件</option><option value="0">不含附件</option></select></div></div><div class="toolbar"><button id="search">查询</button><button id="reset" class="secondary">重置</button><button id="refresh" class="secondary">刷新</button><label style="margin:0"><input id="auto" type="checkbox" checked><span id="auto-label">每 5 秒自动刷新</span></label></div><div id="query-progress" class="query-progress" role="status" aria-live="polite" hidden><progress id="query-progress-bar" aria-label="查询进行中"></progress><span id="query-progress-text">正在查询发件记录…</span><small id="query-progress-elapsed"></small></div><p class="muted">统一查看全站发出的所有邮件（含 SMTP、网页邮箱、v2board/外部系统、自定义发件、营销与发件 API），不限于本地 .Sent 文件夹；新发邮件自动完整归档正文与附件，并关联 Postfix 真实投递状态。</p></section>
 <section class="panel" id="query-results" aria-busy="false"><div class="toolbar" style="margin-top:0"><button id="delete" class="danger" disabled>删除选中记录</button><span id="selection" class="muted">已选 0 封</span><span id="status" role="status" class="muted">正在加载…</span></div><div class="scroll"><table><thead><tr><th><input id="select-all" type="checkbox" aria-label="选择当前页全部记录"></th><th>发件邮箱</th><th>主题</th><th>发件人</th><th>收件人</th><th>发送时间</th><th>状态</th></tr></thead><tbody id="rows"></tbody></table></div><div class="toolbar"><button id="prev" class="secondary">上一页</button><span id="page"></span><button id="next" class="secondary">下一页</button><label style="margin:0">每页 <select id="limit" style="width:auto"><option>25</option><option selected>50</option><option>100</option></select> 封</label></div></section></main>
 <dialog id="detail"><div class="modal-head"><h2 id="subject"></h2><button id="close" class="secondary">关闭</button></div><div id="meta" class="meta"></div><div class="toolbar"><button id="html-tab" class="flow-active-tab">HTML 正文</button><button id="text-tab" class="secondary">纯文本</button><button id="delete-one" class="danger">删除此记录</button></div><iframe id="html-view" class="message-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件正文"></iframe><pre id="text-view" class="hidden"></pre><p id="attachments" class="muted"></p></dialog>
 <script>
@@ -8172,7 +8327,7 @@ GLOBAL_HTML = r"""<!doctype html>
 :root{--ink:#17212b;--muted:#637381;--line:#d9e1e8;--accent:#1677a8;--danger:#b42318}*{box-sizing:border-box}body{margin:0;background:#f5f7f9;color:var(--ink);font:14px system-ui,sans-serif}header{padding:18px 24px;background:#27333e;color:#fff}header a{color:#d8edf7;text-decoration:none}h1{font-size:20px;margin:10px 0 0}main{max-width:1500px;margin:24px auto;padding:0 16px}.panel{background:#fff;border:1px solid var(--line);border-radius:6px;padding:18px;margin-bottom:16px}.fields{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:12px}label{display:block;color:var(--muted);margin-bottom:6px}input,select{width:100%;padding:9px;border:1px solid #b9c7d2;border-radius:4px;font:inherit}button{padding:9px 14px;border:0;border-radius:4px;background:var(--accent);color:#fff;cursor:pointer}button.secondary{background:#64748b}button.danger{background:var(--danger)}button:disabled{opacity:.5;cursor:default}.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}.toolbar input{width:auto}.muted{color:var(--muted)}.error{color:var(--danger)}.scroll{overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:10px 8px;overflow-wrap:anywhere}th{white-space:nowrap;color:var(--muted)}td input,th input{width:auto}td button.link{background:none;color:var(--accent);padding:0;text-align:left;font:inherit}tr.unread td{background:#f1f8fc}td small{display:block;margin-top:5px;color:var(--muted)}.empty{padding:30px;text-align:center;color:var(--muted)}dialog{width:min(1100px,95vw);max-height:92vh;border:1px solid var(--line);border-radius:8px;padding:20px}dialog::backdrop{background:#0006}.modal-head{display:flex;justify-content:space-between;gap:12px}.modal-head h2{margin:0;font-size:18px;overflow-wrap:anywhere}.message-frame{width:100%;height:52vh;border:1px solid var(--line);margin-top:16px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:52vh;overflow:auto;background:#f5f7f9;padding:14px}.hidden{display:none}.meta{overflow-wrap:anywhere;margin:12px 0;color:var(--muted)}@media(max-width:800px){.fields{grid-template-columns:1fr 1fr}main{margin:12px auto;padding:0 10px}}@media(max-width:480px){.fields{grid-template-columns:1fr}}
 .keyword-search{display:grid;grid-template-columns:135px minmax(0,1fr);gap:8px}.query-progress{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:12px;min-height:24px;font-size:12px;color:var(--accent)}.query-progress[hidden]{display:none}.query-progress progress{width:140px;max-width:40%;height:7px;accent-color:var(--accent)}.query-progress small{color:var(--muted)}@media(max-width:480px){.keyword-search{grid-template-columns:1fr}.query-progress progress{width:100px}}
 </style></head><body><header><a href="../">← 邮件控制</a><h1>全局邮件查询</h1></header><main>
-<section class="panel"><div class="fields"><div><label for="domain">精确域名</label><select id="domain"><option value="">全站所有域名</option></select></div><div><label for="prefix">精确邮箱前缀（配合域名）</label><input id="prefix" placeholder="例如 support，不会匹配 support1"></div><div><label for="mailbox">完整邮箱地址（精确查询）</label><input id="mailbox" placeholder="例如 support@example.net"></div><div><label for="scope">邮件范围</label><select id="scope"><option value="all">全部邮件</option><option value="unread">仅未读邮件</option></select></div><div><label for="folder">文件夹</label><select id="folder"><option value="">全部文件夹</option></select></div><div><label for="query">关键词</label><div class="keyword-search"><select id="search-field" aria-label="关键词匹配范围"><option value="all">全部（含正文）</option><option value="subject">仅主题</option><option value="body">仅正文</option><option value="from">仅发件人</option><option value="to">仅收件人</option></select><input id="query" placeholder="输入主题或正文关键词"></div></div><div><label for="date-from">开始日期</label><input id="date-from" type="date"></div><div><label for="date-to">结束日期</label><input id="date-to" type="date"></div><div><label for="has-attachments">附件筛选</label><select id="has-attachments"><option value="">全部邮件</option><option value="1">仅含附件</option><option value="0">不含附件</option></select></div></div><div class="toolbar"><button id="search">查询</button><button id="reset" class="secondary">重置</button><button id="refresh" class="secondary">刷新</button><label style="margin:0"><input id="dedup" type="checkbox" checked><span>合并重复邮件</span></label><label style="margin:0"><input id="auto" type="checkbox" checked><span id="auto-label">每 5 秒自动刷新</span></label></div><div id="query-progress" class="query-progress" role="status" aria-live="polite" hidden><progress id="query-progress-bar" aria-label="查询进行中"></progress><span id="query-progress-text">正在查询邮件…</span><small id="query-progress-elapsed"></small></div><p class="muted">统一查看全站已投递的邮件，包含收件箱和其他文件夹。选择域名可查询该域名下所有邮箱；前缀与域名组合可定位一个邮箱。关键词可选择仅主题、仅正文或全部字段；无关键词每 5 秒刷新，关键词查询每 15 秒刷新，后台页暂停。</p></section>
+<section class="panel"><div class="fields"><div><label for="domain">精确域名</label><select id="domain"><option value="">全站所有域名</option></select></div><div><label for="prefix">精确邮箱前缀（配合域名）</label><input id="prefix" placeholder="例如 support，不会匹配 support1"></div><div><label for="mailbox">完整邮箱地址（精确查询）</label><input id="mailbox" placeholder="例如 support@99765.my.id"></div><div><label for="scope">邮件范围</label><select id="scope"><option value="all">全部邮件</option><option value="unread">仅未读邮件</option></select></div><div><label for="folder">文件夹</label><select id="folder"><option value="">全部文件夹</option></select></div><div><label for="query">关键词</label><div class="keyword-search"><select id="search-field" aria-label="关键词匹配范围"><option value="all">全部（含正文）</option><option value="subject">仅主题</option><option value="body">仅正文</option><option value="from">仅发件人</option><option value="to">仅收件人</option></select><input id="query" placeholder="输入主题或正文关键词"></div></div><div><label for="date-from">开始日期</label><input id="date-from" type="date"></div><div><label for="date-to">结束日期</label><input id="date-to" type="date"></div><div><label for="has-attachments">附件筛选</label><select id="has-attachments"><option value="">全部邮件</option><option value="1">仅含附件</option><option value="0">不含附件</option></select></div></div><div class="toolbar"><button id="search">查询</button><button id="reset" class="secondary">重置</button><button id="refresh" class="secondary">刷新</button><label style="margin:0"><input id="dedup" type="checkbox" checked><span>合并重复邮件</span></label><label style="margin:0"><input id="auto" type="checkbox" checked><span id="auto-label">每 5 秒自动刷新</span></label></div><div id="query-progress" class="query-progress" role="status" aria-live="polite" hidden><progress id="query-progress-bar" aria-label="查询进行中"></progress><span id="query-progress-text">正在查询邮件…</span><small id="query-progress-elapsed"></small></div><p class="muted">统一查看全站已投递的邮件，包含收件箱和其他文件夹。选择域名可查询该域名下所有邮箱；前缀与域名组合可定位一个邮箱。关键词可选择仅主题、仅正文或全部字段；无关键词每 5 秒刷新，关键词查询每 15 秒刷新，后台页暂停。</p></section>
 <section class="panel" id="query-results" aria-busy="false"><div class="toolbar" style="margin-top:0"><button id="delete" class="danger" disabled>删除选中邮件</button><span id="selection" class="muted">已选 0 封</span><span id="status" role="status" class="muted">正在加载…</span></div><div class="scroll"><table><thead><tr><th><input id="select-all" type="checkbox" aria-label="选择当前页全部邮件"></th><th>所属邮箱</th><th>主题</th><th>发件人</th><th>收件人</th><th>入站时间</th><th>文件夹</th></tr></thead><tbody id="rows"></tbody></table></div><div class="toolbar"><button id="prev" class="secondary">上一页</button><span id="page"></span><button id="next" class="secondary">下一页</button><label style="margin:0">每页 <select id="limit" style="width:auto"><option>25</option><option selected>50</option><option>100</option></select> 封</label></div></section></main>
 <dialog id="detail"><div class="modal-head"><h2 id="subject"></h2><button id="close" class="secondary">关闭</button></div><div id="meta" class="meta"></div><div class="toolbar"><button id="html-tab" class="flow-active-tab">HTML 正文</button><button id="text-tab" class="secondary">纯文本</button><button id="detail-block" class="danger">拉黑发件人</button><button id="detail-allow" class="secondary">加入白名单</button><button id="detail-release" class="secondary hidden">放行到收件箱</button><button id="delete-one" class="danger">删除此邮件</button></div><iframe id="html-view" class="message-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件正文"></iframe><pre id="text-view" class="hidden"></pre><p id="attachments" class="muted"></p></dialog>
 <script>
@@ -8334,7 +8489,7 @@ ACCOUNTS_HTML = r"""<!doctype html>
 <title>批量邮箱管理</title>
 <style>
 :root{color-scheme:light;--ink:#17212b;--muted:#637381;--line:#d9e1e8;--accent:#1677a8;--danger:#b42318;--bg:#f5f7f9;--ok:#087443}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,"Segoe UI",sans-serif}header{background:#27333e;color:#fff;padding:18px 24px}header h1{font-size:20px;margin:0 0 4px}header p{margin:0;color:#c8d2db}header a{color:#d8edf7;text-decoration:none;display:inline-block;margin-bottom:10px}main{max-width:1180px;margin:24px auto;padding:0 16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.panel{background:#fff;border:1px solid var(--line);border-radius:6px;padding:18px}.wide{grid-column:1/-1}.panel h2{font-size:16px;margin:0 0 14px}label{display:block;color:var(--muted);margin:10px 0 6px}input,select,textarea{width:100%;border:1px solid #b9c7d2;border-radius:4px;padding:9px;font:inherit;background:#fff}textarea{resize:vertical;min-height:160px}.check{display:flex;align-items:center;gap:8px}.check input{width:auto}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}button{border:0;border-radius:4px;padding:9px 14px;background:var(--accent);color:#fff;cursor:pointer;margin-top:12px}button.secondary{background:#64748b}button.danger{background:var(--danger)}button:disabled{opacity:.55;cursor:not-allowed}.status{color:var(--muted);margin:8px 0}.ok{color:var(--ok)}.error{color:var(--danger)}.summary{padding:10px;background:#f1f4f6;border:1px solid var(--line);border-radius:4px;margin-top:10px}.result{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;overflow-wrap:anywhere}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid var(--line);padding:8px;vertical-align:top}th{color:var(--muted);font-weight:600}.email{overflow-wrap:anywhere}.password{font-family:ui-monospace,monospace;word-break:break-all}.protected{color:var(--muted)}@media(max-width:760px){.grid{grid-template-columns:1fr}.wide{grid-column:auto}main{margin:12px auto;padding:0 10px}th,td{padding:6px 4px;font-size:12px}}
-</style></head><body><header><a href="../">← 返回邮件控制</a><h1>批量邮箱管理</h1><p>按域名批量创建、查看和删除邮箱账户</p></header><main><p id="status" class="status">正在加载...</p><section class="panel"><h2>选择域名</h2><select id="domain"></select><div id="domain-summary" class="summary"></div></section><div class="grid"><section class="panel"><h2>批量新增</h2><label>邮箱前缀</label><textarea id="localparts" placeholder="每行一个，也支持完整邮箱地址&#10;例如：&#10;user01&#10;user02&#10;team@example.org"></textarea><label>初始密码</label><input id="password" type="password" autocomplete="new-password" placeholder="可设置任意非空密码"><label class="check"><input id="generate-password" type="checkbox">为每个邮箱自动生成随机密码</label><label class="check"><input id="change-password" type="checkbox">首次登录强制修改密码</label><label>单邮箱配额（GB，可留空使用默认值）</label><input id="quota" type="number" min="0.1" step="0.1" placeholder="默认 1 GB"><button id="create" type="button">批量创建</button><div id="create-result" class="result"></div></section><section class="panel"><h2>删除邮箱</h2><p class="status">全局管理员账号不可批量删除。勾选后删除会同时清理对应邮箱数据目录。</p><div class="toolbar"><input id="account-filter" placeholder="搜索邮箱前缀或地址" style="max-width:220px"><button id="select-all" type="button" class="secondary small">全选可删除邮箱</button><button id="clear-all" type="button" class="secondary small">清空选择</button><button id="delete" type="button" class="danger">删除选中邮箱</button></div><div id="account-list"></div></section></div></main><script>
+</style></head><body><header><a href="../">← 返回邮件控制</a><h1>批量邮箱管理</h1><p>按域名批量创建、查看和删除邮箱账户</p></header><main><p id="status" class="status">正在加载...</p><section class="panel"><h2>选择域名</h2><select id="domain"></select><div id="domain-summary" class="summary"></div></section><div class="grid"><section class="panel"><h2>批量新增</h2><label>邮箱前缀</label><textarea id="localparts" placeholder="每行一个，也支持完整邮箱地址&#10;例如：&#10;user01&#10;user02&#10;team@665321.xyz"></textarea><label>初始密码</label><input id="password" type="password" autocomplete="new-password" placeholder="可设置任意非空密码"><label class="check"><input id="generate-password" type="checkbox">为每个邮箱自动生成随机密码</label><label class="check"><input id="change-password" type="checkbox">首次登录强制修改密码</label><label>单邮箱配额（GB，可留空使用默认值）</label><input id="quota" type="number" min="0.1" step="0.1" placeholder="默认 1 GB"><button id="create" type="button">批量创建</button><div id="create-result" class="result"></div></section><section class="panel"><h2>删除邮箱</h2><p class="status">全局管理员账号不可批量删除。勾选后删除会同时清理对应邮箱数据目录。</p><div class="toolbar"><input id="account-filter" placeholder="搜索邮箱前缀或地址" style="max-width:220px"><button id="select-all" type="button" class="secondary small">全选可删除邮箱</button><button id="clear-all" type="button" class="secondary small">清空选择</button><button id="delete" type="button" class="danger">删除选中邮箱</button></div><div id="account-list"></div></section></div></main><script>
 const $=s=>document.querySelector(s);const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const apiRoot='../';let domains=[],accounts=[];
 async function api(path,options){const r=await fetch(apiRoot+path,options);const j=await r.json().catch(()=>({error:r.statusText}));if(!r.ok)throw Error(j.error||r.statusText);return j}
 function status(message,good=true){$('#status').textContent=message;$('#status').className='status '+(good?'ok':'error')}
@@ -8412,7 +8567,7 @@ API_HTML = r"""<!doctype html>
 <title>发件 API</title>
 <style>
 :root{color-scheme:light;--ink:#24303a;--muted:#768590;--line:#e1e7eb;--green:#18a34a;--green-dark:#0f873d;--green-soft:#e7f6ec;--danger:#d93636;--bg:#f3f6f8;--card:#fff}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,"Segoe UI",sans-serif}header{padding:18px 24px 12px;background:#fff;border-bottom:1px solid var(--line)}header h1{margin:0;font-size:22px}.crumb{margin:0 0 12px;color:var(--muted)}main{max-width:1800px;margin:0 auto;padding:18px 20px 32px}.filters{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#fff;border:1px solid var(--line);border-radius:6px;padding:14px;margin-bottom:18px}.filters label{color:var(--muted);white-space:nowrap}.filters select,.filters input{height:36px;border:1px solid #cbd6dc;border-radius:4px;background:#fff;padding:0 10px;font:inherit}.filters select{min-width:112px}.filters input{width:142px}.filters input.search{width:210px}.filters button,.toolbar button,.modal-actions button{height:36px;border:1px solid var(--green);border-radius:4px;background:#fff;color:var(--green);padding:0 15px;cursor:pointer;font:inherit}.filters button.primary,.toolbar button.primary,.modal-actions button.primary{background:var(--green);color:#fff}.filters button:hover,.toolbar button:hover,.modal-actions button:hover{border-color:var(--green-dark);background:var(--green-soft)}.filters button.primary:hover,.toolbar button.primary:hover,.modal-actions button.primary:hover{background:var(--green-dark);color:#fff}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px}.stat{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:18px 20px}.stat-title{color:var(--muted);margin-bottom:9px}.stat-title span{margin-left:6px}.stat-value{font-size:28px;font-weight:650}.toolbar{display:flex;align-items:center;gap:10px;margin-bottom:12px}.toolbar .help{color:var(--muted);text-decoration:none}.table-wrap{overflow:auto;background:#fff;border:1px solid var(--line);border-radius:6px}table{width:100%;min-width:1160px;border-collapse:collapse}th,td{text-align:left;padding:12px 10px;border-bottom:1px solid #edf1f3;vertical-align:middle;white-space:nowrap}th{color:#52616d;background:#fafbfc;font-weight:600}tbody tr:last-child td{border-bottom:0}.api-key{display:inline-flex;align-items:center;gap:7px;max-width:350px}.api-key code{display:inline-block;max-width:300px;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;color:#52616d}.copy{border:0;background:transparent;color:var(--green);cursor:pointer;padding:2px}.metric{font-variant-numeric:tabular-nums}.tag{display:inline-block;padding:4px 9px;border-radius:4px;background:var(--green-soft);color:#12813c;font-size:12px}.tag.gray{background:#f0f3f5;color:#697781}.actions{display:flex;align-items:center;gap:10px}.actions button,button.actions-link{border:0!important;background:transparent!important;color:var(--accent,var(--green))!important;padding:0!important;min-height:0!important;cursor:pointer;font:inherit;font-weight:600;text-align:left}button.actions-link:hover{text-decoration:underline}.actions button.danger{color:var(--danger)}.empty{padding:34px!important;text-align:center;color:var(--muted)}.pager{display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:12px 0;color:var(--muted)}.pager button{border:1px solid var(--line);background:#fff;border-radius:4px;padding:6px 10px;cursor:pointer}.pager button:disabled{opacity:.45;cursor:not-allowed}.status{min-height:20px;margin:4px 0 10px;color:var(--muted)}.status.error{color:var(--danger)}.status.ok{color:#087443}.modal{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(20,30,38,.52)}.modal.hidden{display:none}.modal-box{width:min(760px,100%);max-height:calc(100vh - 36px);overflow:auto;background:#fff;border-radius:7px;padding:20px;box-shadow:0 18px 60px rgba(0,0,0,.25)}.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.modal-head h2{margin:0;font-size:18px}.close{border:0;background:#eef2f4;border-radius:4px;padding:4px 10px;font-size:20px;cursor:pointer}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.form-grid .full{grid-column:1/-1}label.field{display:block;color:#52616d;margin:11px 0 6px}input.field,select.field{width:100%;height:38px;border:1px solid #cbd6dc;border-radius:4px;padding:0 10px;background:#fff;font:inherit}.switch-row{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-top:12px}.switch-row label{display:flex;align-items:center;gap:6px}.switch-row input{width:auto}.advanced{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}.advanced summary{cursor:pointer;color:var(--green);font-weight:600}.modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:18px}.modal-actions button.secondary{border-color:var(--line);color:#52616d}.secret{margin-top:12px;padding:12px;background:#fff8df;border:1px solid #ead38a;border-radius:4px;word-break:break-all}.command{white-space:pre-wrap;word-break:break-word;background:#17212b;color:#e9f2f6;border-radius:4px;padding:13px;min-height:120px}.test-result{min-height:22px;margin-top:10px}.test-result.error{color:var(--danger)}.test-result.ok{color:#087443}@media(max-width:950px){.stats{grid-template-columns:repeat(2,1fr)}}@media(max-width:620px){main{padding:12px}.stats{grid-template-columns:1fr}.filters{align-items:stretch}.filters>*{width:100%!important}.form-grid{grid-template-columns:1fr}.form-grid .full{grid-column:auto}.modal{padding:0}.modal-box{height:100%;max-height:none;border-radius:0}.toolbar{align-items:stretch;flex-wrap:wrap}.toolbar button{flex:1}}
-</style></head><body><header><p class="crumb">中控菜单　/　发件 API</p><h1>发件 API</h1></header><main><div id="status" class="status"></div><section class="filters"><label>时间范围：</label><select id="time-range"><option value="7">近7天</option><option value="30">近30天</option><option value="all">全部</option><option value="custom">自定义</option></select><input id="start-date" type="date"><span>至</span><input id="end-date" type="date"><label>状态：</label><select id="active-filter"><option value="-1">全部</option><option value="1">可用</option><option value="0">停用</option></select><label>搜索：</label><input id="keyword" class="search" placeholder="请输入 API 名称"><button id="search">查询</button><button id="refresh-data">刷新数据</button></section><section class="stats"><div class="stat"><div class="stat-title">✈<span>发送总量</span></div><div id="stat-total" class="stat-value">0</div></div><div class="stat"><div class="stat-title">✉<span>平均打开率</span></div><div id="stat-open" class="stat-value">0%</div></div><div class="stat"><div class="stat-title">↗<span>平均点击率</span></div><div id="stat-click" class="stat-value">0%</div></div><div class="stat"><div class="stat-title">⊘<span>平均退信率</span></div><div id="stat-bounce" class="stat-value">0%</div></div></section><div class="toolbar"><button id="new-api" class="primary">新建 API</button><span class="help" title="发信：POST /mail-control/api/v1/send · 查信：GET /mail-control/api/v1/mails · 提取验证码：GET /mail-control/api/v1/code（请求头 X-API-Key）">接口：POST /api/v1/send · GET /api/v1/mails · GET /api/v1/code</span></div><div class="table-wrap"><table><thead><tr><th>API 名称</th><th>API 密钥</th><th>发送量</th><th>打开率</th><th>点击率</th><th>退信率</th><th>状态</th><th>操作</th></tr></thead><tbody id="api-list"></tbody></table></div><div class="pager"><button id="prev-page">‹</button><span id="page-info">1 / 1</span><button id="next-page">›</button><select id="page-size"><option value="10">10 / 页</option><option value="20">20 / 页</option><option value="50">50 / 页</option></select><span id="total-info">Total 0</span></div></main><div id="api-modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><h2 id="api-modal-title">新建 API</h2><button class="close" data-close="api-modal">×</button></div><form id="api-form"><input id="api-id" type="hidden"><div class="form-grid"><div><label class="field">API 名称</label><input id="api-name" class="field" required placeholder="例如：Welcome"></div><div><label class="field">发件人</label><select id="api-sender" class="field" required></select></div><div><label class="field">显示名称</label><input id="api-sender-name" class="field" placeholder="例如：品牌名称"></div><div><label class="field">主题</label><input id="api-subject" class="field" placeholder="请输入邮件主题"></div><div><label class="field">邮件模板</label><select id="api-template" class="field"><option value="0">请选择邮件模板</option></select></div><div><label class="field">联系人分组</label><select id="api-group" class="field"><option value="0">不使用分组</option></select></div></div><div class="switch-row"><label><input id="api-active" type="checkbox" checked>启用 API</label><label><input id="api-can-read" type="checkbox">允许查信与提取验证码（GET /api/v1/mails、/api/v1/code）</label></div><div id="read-scope-row" class="hidden"><label class="field">允许读取的邮箱范围（留空仅限上方发件人邮箱；填 <code>*</code> 允许全站；支持 <code>*@域名</code> 或多个邮箱逗号分隔）</label><input id="api-read-mailboxes" class="field" placeholder="例如：* 或 *@example.com, support@example.org"></div><details class="advanced"><summary>高级功能</summary><div class="form-grid"><div><label class="field">IP 白名单</label><input id="api-ip" class="field" placeholder="例如：203.0.113.10, 203.0.113.0/24"></div><div><label class="field">过期时间</label><input id="api-expires" class="field" type="datetime-local"></div></div><div class="switch-row"><label><input id="api-unsubscribe" type="checkbox" checked>退订链接</label><label><input id="api-track-open" type="checkbox" checked>打开统计</label><label><input id="api-track-click" type="checkbox" checked>点击统计</label></div><div id="reset-key-row" class="switch-row hidden"><label><input id="api-reset-key" type="checkbox">保存时重置 API 密钥</label></div></details><div class="modal-actions"><button type="button" class="secondary" data-close="api-modal">取消</button><button type="submit" class="primary">保存</button></div></form><div id="new-secret" class="secret hidden"></div></div></div><div id="test-modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><h2>Test API</h2><button class="close" data-close="test-modal">×</button></div><label class="field">测试邮件</label><input id="test-recipient" class="field" type="email" placeholder="请输入测试邮箱"><label class="field">Command</label><pre id="test-command" class="command"></pre><div class="modal-actions"><button id="copy-command" type="button" class="secondary">复制命令</button><button id="send-test" type="button" class="primary">发送测试邮件</button></div><div id="test-result" class="test-result"></div></div></div><script>
+</style></head><body><header><p class="crumb">中控菜单　/　发件 API</p><h1>发件 API</h1></header><main><div id="status" class="status"></div><section class="filters"><label>时间范围：</label><select id="time-range"><option value="7">近7天</option><option value="30">近30天</option><option value="all">全部</option><option value="custom">自定义</option></select><input id="start-date" type="date"><span>至</span><input id="end-date" type="date"><label>状态：</label><select id="active-filter"><option value="-1">全部</option><option value="1">可用</option><option value="0">停用</option></select><label>搜索：</label><input id="keyword" class="search" placeholder="请输入 API 名称"><button id="search">查询</button><button id="refresh-data">刷新数据</button></section><section class="stats"><div class="stat"><div class="stat-title">✈<span>发送总量</span></div><div id="stat-total" class="stat-value">0</div></div><div class="stat"><div class="stat-title">✉<span>平均打开率</span></div><div id="stat-open" class="stat-value">0%</div></div><div class="stat"><div class="stat-title">↗<span>平均点击率</span></div><div id="stat-click" class="stat-value">0%</div></div><div class="stat"><div class="stat-title">⊘<span>平均退信率</span></div><div id="stat-bounce" class="stat-value">0%</div></div></section><div class="toolbar"><button id="new-api" class="primary">新建 API</button><span class="help" title="发信：POST /mail-control/api/v1/send · 查信：GET /mail-control/api/v1/mails · 提取验证码：GET /mail-control/api/v1/code（请求头 X-API-Key）">接口：POST /api/v1/send · GET /api/v1/mails · GET /api/v1/code</span></div><div class="table-wrap"><table><thead><tr><th>API 名称</th><th>API 密钥</th><th>发送量</th><th>打开率</th><th>点击率</th><th>退信率</th><th>状态</th><th>操作</th></tr></thead><tbody id="api-list"></tbody></table></div><div class="pager"><button id="prev-page">‹</button><span id="page-info">1 / 1</span><button id="next-page">›</button><select id="page-size"><option value="10">10 / 页</option><option value="20">20 / 页</option><option value="50">50 / 页</option></select><span id="total-info">Total 0</span></div></main><div id="api-modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><h2 id="api-modal-title">新建 API</h2><button class="close" data-close="api-modal">×</button></div><form id="api-form"><input id="api-id" type="hidden"><div class="form-grid"><div><label class="field">API 名称</label><input id="api-name" class="field" required placeholder="例如：Welcome"></div><div><label class="field">发件人</label><select id="api-sender" class="field" required></select></div><div><label class="field">显示名称</label><input id="api-sender-name" class="field" placeholder="例如：品牌名称"></div><div><label class="field">主题</label><input id="api-subject" class="field" placeholder="请输入邮件主题"></div><div><label class="field">邮件模板</label><select id="api-template" class="field"><option value="0">请选择邮件模板</option></select></div><div><label class="field">联系人分组</label><select id="api-group" class="field"><option value="0">不使用分组</option></select></div></div><div class="switch-row"><label><input id="api-active" type="checkbox" checked>启用 API</label><label><input id="api-can-read" type="checkbox">允许查信与提取验证码（GET /api/v1/mails、/api/v1/code）</label></div><div id="read-scope-row" class="hidden"><label class="field">允许读取的邮箱范围（留空仅限上方发件人邮箱；填 <code>*</code> 允许全站；支持 <code>*@域名</code> 或多个邮箱逗号分隔）</label><input id="api-read-mailboxes" class="field" placeholder="例如：* 或 *@qnns.de, support@665321.xyz"></div><details class="advanced"><summary>高级功能</summary><div class="form-grid"><div><label class="field">IP 白名单</label><input id="api-ip" class="field" placeholder="例如：203.0.113.10, 203.0.113.0/24"></div><div><label class="field">过期时间</label><input id="api-expires" class="field" type="datetime-local"></div></div><div class="switch-row"><label><input id="api-unsubscribe" type="checkbox" checked>退订链接</label><label><input id="api-track-open" type="checkbox" checked>打开统计</label><label><input id="api-track-click" type="checkbox" checked>点击统计</label></div><div id="reset-key-row" class="switch-row hidden"><label><input id="api-reset-key" type="checkbox">保存时重置 API 密钥</label></div></details><div class="modal-actions"><button type="button" class="secondary" data-close="api-modal">取消</button><button type="submit" class="primary">保存</button></div></form><div id="new-secret" class="secret hidden"></div></div></div><div id="test-modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><h2>Test API</h2><button class="close" data-close="test-modal">×</button></div><label class="field">测试邮件</label><input id="test-recipient" class="field" type="email" placeholder="请输入测试邮箱"><label class="field">Command</label><pre id="test-command" class="command"></pre><div class="modal-actions"><button id="copy-command" type="button" class="secondary">复制命令</button><button id="send-test" type="button" class="primary">发送测试邮件</button></div><div id="test-result" class="test-result"></div></div></div><script>
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)],esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),apiRoot=location.pathname.replace(/\/marketing(?:\/manage)?\/?$/,'/');let rows=[],groups=[],templates=[],rawKeys={},activeTest=null,state={page:1,pageSize:10,total:0};
 async function api(path,options){const r=await fetch(apiRoot+path,options);const j=await r.json().catch(()=>({error:r.statusText}));if(!r.ok)throw Error(j.error||r.statusText);return j}
 function status(message,kind=''){const el=$('#status');el.textContent=message;el.className='status '+kind}
@@ -8678,7 +8833,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_content(render_unsubscribe_html(email_q, token_q, completed=False), "text/html; charset=utf-8")
             return
-        if parsed.path in {"/api/v1/mails", "/api/v1/code"}:
+        if parsed.path in {"/api/v1/mails", "/api/v1/code", "/api/v1/meta", "/api/v1/suppressions"}:
             api_key = self.require_api_key()
             if not api_key:
                 return
@@ -8690,8 +8845,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if parsed.path == "/api/v1/mails":
                     self.send_json(api_v1_list_mails(api_key, query))
-                else:
+                elif parsed.path == "/api/v1/code":
                     self.send_json(api_v1_extract_code(api_key, query))
+                elif parsed.path == "/api/v1/meta":
+                    self.send_json(api_v1_get_meta(api_key))
+                else:
+                    self.send_json(api_v1_list_suppressions(api_key, int((query.get("limit") or ["10000"])[0])))
             except PermissionError as exc:
                 self.send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
             except (ValueError, OSError, sqlite3.Error) as exc:
@@ -8957,7 +9116,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_content(render_unsubscribe_html(email_v, token_v, error=str(exc)), "text/html; charset=utf-8", HTTPStatus.BAD_REQUEST)
             return
-        api_endpoint = parsed.path in {"/api/v1/send", "/api/v1/batch-send"}
+        api_endpoint = parsed.path in {"/api/v1/send", "/api/v1/batch-send", "/api/v1/delivery-status"}
         api_key_row = None
         if api_endpoint:
             api_key_row = self.require_api_key()
@@ -9006,7 +9165,10 @@ class Handler(BaseHTTPRequestHandler):
                         upload_request_finish(self.upload_event_id, "rejected", error="当前 IP 不在 API 白名单中")
                     self.send_json({"error": "当前 IP 不在 API 白名单中"}, HTTPStatus.FORBIDDEN)
                     return
-                self.send_json(send_api_message(payload, api_key, self.public_url()), HTTPStatus.OK)
+                if parsed.path == "/api/v1/delivery-status":
+                    self.send_json(api_v1_delivery_status(payload, api_key), HTTPStatus.OK)
+                else:
+                    self.send_json(send_api_message(payload, api_key, self.public_url()), HTTPStatus.OK)
             elif parsed.path == "/api/custom-send":
                 self.send_json(custom_send_message(payload), HTTPStatus.OK)
             elif parsed.path == "/api/message/release":                self.send_json(release_message(payload.get("mailbox", ""), payload.get("path", "")), HTTPStatus.OK)
