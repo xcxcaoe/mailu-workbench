@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Modern, clean UI templates for Mailu Cloud Notes:
 1. NOTES_APP_HTML   -> Imported from notes_app_html.py (Flagship SiYuan workspace + mobile app layout)
-2. NOTES_ADMIN_HTML -> Admin console for domain/user permissions, quotas, S3/WebDAV migration, and Google Drive backup
+2. NOTES_ADMIN_HTML -> Admin console for domain/user permissions, quotas, S3/WebDAV presets & snapshots, and Baota-style Google Drive OAuth backup
 """
 
 from notes_app_html import NOTES_APP_HTML
@@ -16,6 +16,7 @@ NOTES_ADMIN_HTML = r"""<!doctype html>
 :root{--ink:#1e293b;--muted:#64748b;--line:#e2e8f0;--accent:#4f6ef7;--accent-soft:#eef2ff;--ok:#059669;--ok-soft:#ecfdf5;--warn:#b45309;--warn-soft:#fffbeb;--danger:#e11d48;--danger-soft:#fff1f2;--card:#fff;--bg:#f8fafc}
 html[data-theme="dark"]{--ink:#e5edf8;--muted:#94a3b8;--line:#1f2a3d;--accent:#6b8afd;--accent-soft:rgba(107,138,253,.16);--ok:#34d399;--ok-soft:rgba(16,185,129,.16);--warn:#fbbf24;--warn-soft:rgba(245,158,11,.16);--danger:#fb7185;--danger-soft:rgba(244,63,94,.16);--card:#111827;--bg:#0b0f17}
 *{box-sizing:border-box}
+html,body{max-width:100vw;overflow-x:hidden}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 Inter,system-ui,-apple-system,"Microsoft YaHei",sans-serif}
 header{padding:20px 24px 16px;background:var(--card);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 header h1{margin:4px 0 0;font-size:21px;font-weight:700}header p{margin:4px 0 0;font-size:12.5px;color:var(--muted)}
@@ -35,25 +36,39 @@ main{max-width:1520px;margin:0 auto;padding:20px 24px 40px}
 .field-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px 14px}
 .field-grid .full{grid-column:1/-1}
 label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
-input:not([type=checkbox]):not([type=radio]),select{width:100%;height:37px;padding:0 10px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--ink);font:inherit}
+input:not([type=checkbox]):not([type=radio]),select,textarea{width:100%;height:37px;padding:0 10px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--ink);font:inherit}
+textarea{height:auto;padding:9px 10px;min-height:84px;resize:vertical}
 .btn{height:35px;padding:0 14px;border:1px solid var(--accent);border-radius:7px;background:var(--accent);color:#fff;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none}
 .btn:hover{filter:brightness(.94)}.btn:disabled{opacity:.45;cursor:not-allowed}
 .btn.soft{background:var(--card);color:var(--ink);border-color:var(--line)}.btn.soft:hover{border-color:var(--accent);color:var(--accent)}
 .btn.danger{background:var(--danger-soft);color:var(--danger);border-color:rgba(225,29,72,.3)}.btn.danger:hover{background:var(--danger);color:#fff}
+.btn.ok{background:var(--ok);border-color:var(--ok);color:#fff}
 .btn.sm{height:29px;padding:0 10px;font-size:12px}
 .badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:99px;font-size:11.5px;font-weight:600;white-space:nowrap}
 .badge.ok{background:var(--ok-soft);color:var(--ok)}.badge.off{background:var(--bg);color:var(--muted);border:1px solid var(--line)}.badge.info{background:var(--accent-soft);color:var(--accent)}.badge.warn{background:var(--warn-soft);color:var(--warn)}
-.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:8px}
+.table-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:8px}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:10px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
 th{background:var(--bg);color:var(--muted);font-size:12px;font-weight:600;white-space:nowrap}
 tbody tr:last-child td{border-bottom:0}
-.backend-card{border:1.5px solid var(--line);border-radius:10px;padding:14px;cursor:pointer;transition:all .14s}
+.backend-card{border:1.5px solid var(--line);border-radius:10px;padding:14px;cursor:pointer;transition:all .14s;position:relative}
 .backend-card.active{border-color:var(--accent);background:var(--accent-soft)}
-.backend-card h3{margin:0 0 4px;font-size:14.5px}.backend-card p{margin:0;font-size:12px;color:var(--muted)}
+.backend-card h3{margin:0 0 4px;font-size:14.5px;display:flex;align-items:center;justify-content:space-between;gap:6px}.backend-card p{margin:0;font-size:12px;color:var(--muted)}
+.preset-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.preset-chip{height:27px;padding:0 10px;border:1px solid var(--line);border-radius:99px;background:var(--bg);color:var(--ink);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+.preset-chip:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
 .status-msg{min-height:22px;margin:0 0 12px;font-size:13px;color:var(--muted)}.status-msg.ok{color:var(--ok)}.status-msg.err{color:var(--danger)}
-.guide-box{padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:8px;background:var(--bg);font-size:12.5px;line-height:1.65;margin-bottom:14px}
+.guide-box{padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:8px;background:var(--bg);font-size:12.5px;line-height:1.68;margin-bottom:14px}
+.guide-box code{padding:1px 5px;border-radius:4px;background:var(--card);border:1px solid var(--line);font-size:12px}
+.copy-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);max-width:100%}
+.copy-row code{flex:1 1 200px;min-width:0;border:0;background:transparent;padding:0;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;word-break:break-all;color:var(--ink)}
+.mode-switch{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:10px}
+.mode-card{min-width:0;padding:10px 12px;border:1.5px solid var(--line);border-radius:8px;cursor:pointer;background:var(--bg)}
+.mode-card.active{border-color:var(--accent);background:var(--accent-soft)}
+.mode-card strong{display:block;font-size:13px;margin-bottom:2px}
+.mode-card small{color:var(--muted);font-size:11.5px}
 .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.err-log{margin-top:8px;padding:8px 10px;border:1px solid rgba(225,29,72,.3);border-radius:7px;background:var(--danger-soft);color:var(--danger);font-size:12px;white-space:pre-wrap;display:none}
 /* High-specificity overrides against shared flow-tools.css */
 body.flow-tools a.btn,body.flow-tools button.btn{background:var(--accent)!important;color:#fff!important;border:1px solid var(--accent)!important;box-shadow:none!important}
 body.flow-tools a.btn:hover,body.flow-tools button.btn:hover{filter:brightness(.94);color:#fff!important}
@@ -61,11 +76,13 @@ body.flow-tools a.btn.soft,body.flow-tools button.btn.soft{background:var(--card
 body.flow-tools a.btn.soft:hover,body.flow-tools button.btn.soft:hover{border-color:var(--accent)!important;color:var(--accent)!important}
 body.flow-tools button.btn.danger{background:var(--danger-soft)!important;color:var(--danger)!important;border:1px solid rgba(225,29,72,.3)!important}
 body.flow-tools button.btn.danger:hover{background:var(--danger)!important;color:#fff!important}
-body.flow-tools #btn-backup-gd{background:var(--ok)!important;border-color:var(--ok)!important;color:#fff!important}
+body.flow-tools button.btn.ok,body.flow-tools #btn-backup-gd,body.flow-tools #btn-rb-now{background:var(--ok)!important;border-color:var(--ok)!important;color:#fff!important}
+body.flow-tools button.preset-chip{background:var(--bg)!important;color:var(--ink)!important;border:1px solid var(--line)!important;box-shadow:none!important}
+body.flow-tools button.preset-chip:hover{border-color:var(--accent)!important;color:var(--accent)!important;background:var(--accent-soft)!important}
 body.flow-tools .tabs button.tab-btn{background:transparent!important;border:0!important;border-bottom:2px solid transparent!important;border-radius:0!important;color:var(--muted)!important;box-shadow:none!important}
 body.flow-tools .tabs button.tab-btn.active{color:var(--accent)!important;border-bottom-color:var(--accent)!important;background:transparent!important}
-@media(max-width:1080px){.kpis{grid-template-columns:repeat(2,1fr)}.grid-2,.grid-3,.field-grid{grid-template-columns:1fr}}
-@media(max-width:760px){header{padding:14px 16px}main{padding:14px 14px 28px}.kpis{grid-template-columns:1fr}.panel{padding:14px}.tabs{overflow-x:auto;flex-wrap:nowrap;scrollbar-width:none}.tab-btn{white-space:nowrap;flex:none}input:not([type=checkbox]):not([type=radio]),select{font-size:16px}}
+@media(max-width:1100px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-2,.grid-3,.field-grid,.mode-switch{grid-template-columns:1fr}}
+@media(max-width:760px){header{padding:14px 14px}header h1{font-size:18px}main{padding:12px 12px 28px}.kpis{grid-template-columns:1fr}.panel{padding:14px}.tabs{overflow-x:auto;flex-wrap:nowrap;-webkit-overflow-scrolling:touch;scrollbar-width:none}.tab-btn{white-space:nowrap;flex:none;padding:9px 12px;font-size:13px}.toolbar{gap:6px}.btn{font-size:12.5px;padding:0 11px}.copy-row code{flex-basis:100%}input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px}}
 </style>
 </head>
 <body>
@@ -73,7 +90,7 @@ body.flow-tools .tabs button.tab-btn.active{color:var(--accent)!important;border
   <div>
     <a href="../" style="font-size:12px;color:var(--accent);text-decoration:none">← 返回邮件工作台</a>
     <h1>云笔记权限、跨服存储与谷歌网盘备份中心</h1>
-    <p>按域名 / 单邮箱精细化开启云笔记权限与配额 · S3/WebDAV 跨服务器实时存储与一键迁移 · Google Drive 自动与手动备份还原</p>
+    <p>按域名 / 单邮箱精细化开启云笔记权限与配额 · S3/WebDAV 跨服务器实时存储与全量快照备份 · 宝塔式 Google Drive 极简授权备份</p>
   </div>
   <div class="toolbar">
     <a class="btn" href="/notes/">打开我的云笔记</a>
@@ -88,12 +105,12 @@ body.flow-tools .tabs button.tab-btn.active{color:var(--accent)!important;border
     <div class="kpi"><small>已授权邮箱 / 全站邮箱</small><strong id="kpi-users">0 / 0</strong><div class="sub" id="kpi-domains">覆盖 0 个托管域名</div></div>
     <div class="kpi"><small>全站文档 / 文件总数</small><strong id="kpi-items">0 / 0</strong><div class="sub">独立 WAL + FTS5 索引库</div></div>
     <div class="kpi"><small>云笔记已用空间 / 红线上限</small><strong id="kpi-space">0 MB</strong><div class="sub" id="kpi-disk">正在读取磁盘安全水位…</div></div>
-    <div class="kpi"><small>实时存储后端 / 谷歌网盘备份</small><strong id="kpi-backend">本地存储</strong><div class="sub" id="kpi-gdrive">Google Drive 未配置</div></div>
+    <div class="kpi"><small>实时存储后端 / 云端备份</small><strong id="kpi-backend">本地存储</strong><div class="sub" id="kpi-gdrive">Google Drive 未配置</div></div>
   </section>
 
   <nav class="tabs">
     <button class="tab-btn active" data-tab="perms">域名与单邮箱权限</button>
-    <button class="tab-btn" data-tab="storage">跨服存储与一键迁移</button>
+    <button class="tab-btn" data-tab="storage">跨服存储与远端快照备份</button>
     <button class="tab-btn" data-tab="gdrive">Google Drive 谷歌网盘备份</button>
   </nav>
 
@@ -142,14 +159,26 @@ body.flow-tools .tabs button.tab-btn.active{color:var(--accent)!important;border
     </div>
   </section>
 
-  <!-- Tab 2: Cross-server Storage & Migration -->
+  <!-- Tab 2: Cross-server Storage, Presets, Migration & Remote Snapshots -->
   <section id="pane-storage" class="tab-pane">
     <div class="panel">
-      <div class="panel-head"><h2>实时文件存储后端（支持跨服务器共享与在线通用）</h2></div>
+      <div class="panel-head">
+        <h2>实时文件存储后端（支持跨服务器共享、实时存取与异地容灾）</h2>
+        <span id="active-backend-badge" class="badge ok">当前生效：本地存储</span>
+      </div>
       <div class="grid-3" style="margin-bottom:16px">
-        <div class="backend-card active" data-backend="local"><h3>本地服务器存储</h3><p>存于本机 <code>/opt/mail-control/notes_files</code>，零延迟，自动受磁盘红线保护</p></div>
-        <div class="backend-card" data-backend="s3"><h3>S3 / R2 兼容对象存储</h3><p>支持 Cloudflare R2 / AWS S3 / Backblaze B2 / MinIO / 阿里云 OSS，实时直写与多服通用</p></div>
-        <div class="backend-card" data-backend="webdav"><h3>WebDAV 跨服存储</h3><p>支持 Nextcloud / Alist / OpenList / 任意其他 VPS Nginx WebDAV，实时在线存取</p></div>
+        <div class="backend-card active" data-backend="local">
+          <h3><span>本地服务器存储</span><span class="badge off" id="b-tag-local">本机</span></h3>
+          <p>存于 <code>/opt/mail-control/notes_files</code>，零延迟，受磁盘安全红线保护</p>
+        </div>
+        <div class="backend-card" data-backend="s3">
+          <h3><span>S3 / R2 兼容对象存储</span><span class="badge info" id="b-tag-s3">推荐跨服</span></h3>
+          <p>点击展开配置 Cloudflare R2 / 阿里云 OSS / 腾讯云 COS / MinIO / AWS S3 / Backblaze B2</p>
+        </div>
+        <div class="backend-card" data-backend="webdav">
+          <h3><span>WebDAV 跨服存储</span><span class="badge info" id="b-tag-webdav">多服通用</span></h3>
+          <p>点击展开配置 Alist / OpenList / Nextcloud / 宝塔或任意 VPS 的 Nginx WebDAV</p>
+        </div>
       </div>
 
       <div class="field-grid" style="margin-bottom:14px">
@@ -157,32 +186,91 @@ body.flow-tools .tabs button.tab-btn.active{color:var(--accent)!important;border
         <div><label>本机磁盘最低安全预留（GB，低于此值停止新上传保护邮局）</label><input id="st-min-free" type="number" step="0.5" min="0.5" max="100" value="2"></div>
       </div>
 
-      <div id="cfg-s3-box" class="field-grid" style="display:none;padding-top:12px;border-top:1px solid var(--line);margin-bottom:14px">
-        <div class="full"><label>S3 / R2 Endpoint 地址</label><input id="s3-endpoint" placeholder="例如 https://<account_id>.r2.cloudflarestorage.com"></div>
-        <div><label>Bucket 桶名</label><input id="s3-bucket" placeholder="例如 mailu-notes"></div>
-        <div><label>Region（R2 填 auto）</label><input id="s3-region" value="auto"></div>
-        <div><label>Access Key ID</label><input id="s3-ak" autocomplete="off"></div>
-        <div><label>Secret Access Key</label><input id="s3-sk" type="password" autocomplete="new-password" placeholder="未修改保留原值"></div>
-        <div><label>对象路径前缀</label><input id="s3-prefix" value="mailu-notes/"></div>
-        <div style="display:flex;align-items:center;padding-top:18px"><label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--ink)"><input id="s3-pathstyle" type="checkbox" checked>使用 Path-Style（R2 / MinIO 推荐开启）</label></div>
+      <div id="cfg-s3-box" style="display:none;padding-top:14px;border-top:1px solid var(--line);margin-bottom:14px">
+        <div class="preset-bar">
+          <span style="font-size:12px;color:var(--muted);font-weight:600">一键填充服务商规则：</span>
+          <button class="preset-chip" type="button" data-s3-preset="r2">Cloudflare R2（免费 10GB）</button>
+          <button class="preset-chip" type="button" data-s3-preset="oss">阿里云 OSS</button>
+          <button class="preset-chip" type="button" data-s3-preset="cos">腾讯云 COS</button>
+          <button class="preset-chip" type="button" data-s3-preset="b2">Backblaze B2</button>
+          <button class="preset-chip" type="button" data-s3-preset="minio">自建 MinIO</button>
+          <button class="preset-chip" type="button" data-s3-preset="aws">AWS S3</button>
+        </div>
+        <div id="s3-rule-hint" class="guide-box" style="margin-bottom:12px">
+          <b>S3 / R2 地址规则说明：</b>Endpoint 填写 <code>https://服务商域名</code>（末尾无需加 Bucket 名），例如 Cloudflare R2 为 <code>https://&lt;你的AccountID&gt;.r2.cloudflarestorage.com</code>、Region 填 <code>auto</code>、开启 Path-Style；阿里云 OSS / 腾讯云 COS 建议关闭 Path-Style 并填写地域外网 Endpoint。
+        </div>
+        <div class="field-grid">
+          <div class="full"><label>S3 / R2 Endpoint 地址</label><input id="s3-endpoint" placeholder="例如 https://<account_id>.r2.cloudflarestorage.com"></div>
+          <div><label>Bucket 桶名</label><input id="s3-bucket" placeholder="例如 mailu-notes"></div>
+          <div><label>Region（R2 填 auto，阿里云如 cn-hongkong）</label><input id="s3-region" value="auto"></div>
+          <div><label>Access Key ID</label><input id="s3-ak" autocomplete="off"></div>
+          <div><label>Secret Access Key</label><input id="s3-sk" type="password" autocomplete="new-password" placeholder="未修改保留原值"></div>
+          <div><label>对象路径前缀（自动隔离目录）</label><input id="s3-prefix" value="mailu-notes/"></div>
+          <div style="display:flex;align-items:center;padding-top:18px"><label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--ink)"><input id="s3-pathstyle" type="checkbox" checked>使用 Path-Style（R2 / MinIO / B2 开启，OSS / COS 关闭）</label></div>
+        </div>
       </div>
 
-      <div id="cfg-webdav-box" class="field-grid" style="display:none;padding-top:12px;border-top:1px solid var(--line);margin-bottom:14px">
-        <div class="full"><label>WebDAV 目录 URL（如另一台服务器或 Alist / Nextcloud）</label><input id="wd-url" placeholder="例如 https://dav.example.com/dav/mailu-notes"></div>
-        <div><label>用户名</label><input id="wd-user" autocomplete="off"></div>
-        <div><label>密码 / 应用令牌</label><input id="wd-pass" type="password" autocomplete="new-password" placeholder="未修改保留原值"></div>
+      <div id="cfg-webdav-box" style="display:none;padding-top:14px;border-top:1px solid var(--line);margin-bottom:14px">
+        <div class="preset-bar">
+          <span style="font-size:12px;color:var(--muted);font-weight:600">一键填充 WebDAV 规则：</span>
+          <button class="preset-chip" type="button" data-wd-preset="alist">Alist / OpenList</button>
+          <button class="preset-chip" type="button" data-wd-preset="nextcloud">Nextcloud / OwnCloud</button>
+          <button class="preset-chip" type="button" data-wd-preset="vps">另一台 VPS / 宝塔 WebDAV</button>
+        </div>
+        <div id="wd-rule-hint" class="guide-box" style="margin-bottom:12px">
+          <b>WebDAV 地址规则说明：</b>必须以 <code>https://</code> 或 <code>http://</code> 开头，指向可读写目录。例如 Alist 为 <code>https://你的域名/dav/mailu-notes</code>（用户需开启 WebDAV 读取/管理权限）；Nextcloud 为 <code>https://你的域名/remote.php/dav/files/用户名/mailu-notes</code>（建议使用应用专用密码）。
+        </div>
+        <div class="field-grid">
+          <div class="full"><label>WebDAV 目录 URL</label><input id="wd-url" placeholder="例如 https://dav.example.com/dav/mailu-notes"></div>
+          <div><label>用户名</label><input id="wd-user" autocomplete="off"></div>
+          <div><label>密码 / 应用令牌</label><input id="wd-pass" type="password" autocomplete="new-password" placeholder="未修改保留原值"></div>
+        </div>
       </div>
 
       <div class="toolbar">
-        <button id="btn-save-storage" class="btn" type="button">保存存储配置</button>
-        <button id="btn-test-storage" class="btn soft" type="button">测试读写连通性</button>
+        <button id="btn-save-storage" class="btn" type="button">保存并生效存储配置</button>
+        <button id="btn-test-storage" class="btn soft" type="button">真实读写回环测试</button>
         <span id="storage-test-msg" style="font-size:12.5px;color:var(--muted)"></span>
+      </div>
+    </div>
+
+    <!-- Real Remote S3/WebDAV Full Snapshot Backup & Restore -->
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>远端 S3 / WebDAV 全站笔记快照备份与一键还原（文档 + 代码 + HTML + 附件全量容灾）</h2>
+          <div id="rb-last-info" style="font-size:12px;color:var(--muted);margin-top:3px">不仅同步附件，更支持将全站笔记库定时打包至远端 S3 / WebDAV 的 <code>_backups/</code> 目录并随时还原</div>
+        </div>
+        <div class="toolbar">
+          <button id="btn-rb-list" class="btn soft sm" type="button">刷新远端快照</button>
+          <button id="btn-rb-batch-del" class="btn danger sm" type="button" disabled>批量删除快照</button>
+        </div>
+      </div>
+      <div class="field-grid" style="margin-bottom:12px">
+        <div><label>远端快照目标</label><select id="rb-target"><option value="s3">S3 / R2 对象存储</option><option value="webdav">WebDAV 跨服存储</option></select></div>
+        <div><label>定时自动快照周期</label><select id="rb-schedule"><option value="off">关闭（仅手动触发）</option><option value="6h">每 6 小时自动快照</option><option value="daily">每天自动快照</option><option value="weekly">每周自动快照</option></select></div>
+        <div><label>远端保留最近份数（超限自动清理）</label><input id="rb-keep" type="number" min="1" max="100" value="10"></div>
+        <div style="display:flex;align-items:center;gap:16px;padding-top:18px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--ink)"><input id="rb-enabled" type="checkbox">启用定时远端快照</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--ink)"><input id="rb-inc-files" type="checkbox" checked>包含全部附件</label>
+        </div>
+      </div>
+      <div class="toolbar" style="margin-bottom:14px">
+        <button id="btn-save-rb" class="btn soft" type="button">保存快照计划</button>
+        <button id="btn-rb-now" class="btn ok" type="button">立即全量快照到远端</button>
+        <span id="rb-msg" style="font-size:12.5px;color:var(--muted)"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:32px"><input id="rb-all" type="checkbox"></th><th>远端快照文件名</th><th>大小</th><th>更新时间</th><th>操作</th></tr></thead>
+          <tbody id="rb-rows"><tr><td colspan="5" style="text-align:center;padding:22px;color:var(--muted)">配置上方 S3 或 WebDAV 后，点击「立即全量快照到远端」或「刷新远端快照」即可管理异地备份</td></tr></tbody>
+        </table>
       </div>
     </div>
 
     <div class="grid-2">
       <div class="panel">
-        <div class="panel-head"><h2>一键转存 / 迁移已有文件到目标后端</h2></div>
+        <div class="panel-head"><h2>一键转存 / 迁移已有附件到目标后端</h2></div>
         <p style="margin:0 0 12px;font-size:12.5px;color:var(--muted)">自动逐个校验 SHA-256 完整性并迁移所有已保存文件，平滑切换不中断在线访问。</p>
         <div id="backend-dist-text" style="font-size:12.5px;margin-bottom:12px;color:var(--ink)"></div>
         <div class="field-grid" style="margin-bottom:12px">
@@ -193,10 +281,11 @@ body.flow-tools .tabs button.tab-btn.active{color:var(--accent)!important;border
           <button id="btn-start-migrate" class="btn" type="button">开始全量迁移转存</button>
           <span id="mig-status" style="font-size:12.5px;color:var(--muted)"></span>
         </div>
+        <div id="mig-errors" class="err-log"></div>
       </div>
 
       <div class="panel">
-        <div class="panel-head"><h2>跨服务器可移植归档包（一键搬家 / 异地同步）</h2></div>
+        <div class="panel-head"><h2>跨服务器可移植归档包（一键搬家 / 离线导入）</h2></div>
         <p style="margin:0 0 12px;font-size:12.5px;color:var(--muted)">归档包包含全站策略、全部邮箱的规范 Markdown/HTML/代码目录树与原始附件，可随时导入至任意新服务器。</p>
         <div class="toolbar">
           <a class="btn" href="../api/notes-admin/export-all">导出全站可移植归档包 (.zip)</a>
@@ -207,28 +296,67 @@ body.flow-tools .tabs button.tab-btn.active{color:var(--accent)!important;border
     </div>
   </section>
 
-  <!-- Tab 3: Google Drive Backup -->
+  <!-- Tab 3: Google Drive Backup (Baota-Style Simplified OAuth) -->
   <section id="pane-gdrive" class="tab-pane">
     <div class="panel">
-      <div class="panel-head"><h2>Google Drive（谷歌网盘）直连备份配置</h2></div>
-      <div class="guide-box">
-        <b>3 步完成个人谷歌网盘授权（零第三方中转，直连官方 Google Drive API v3）：</b><br>
-        ① 在 Google Cloud Console 开启 <code>Google Drive API</code> 并创建「桌面应用」OAuth2 客户端，填入下方 <b>Client ID</b> 与 <b>Client Secret</b>；<br>
-        ② 点击「生成 Google 授权链接」打开授权页并同意授权，浏览器跳转到 <code>http://localhost/?code=...</code> 后复制整个地址栏或 <code>code</code> 参数；<br>
-        ③ 粘贴到下方「授权码」框点击「一键换取永久 Refresh Token」，即可自动保存并支持一键备份与定时自动备份。
+      <div class="panel-head">
+        <div>
+          <h2>Google Drive（谷歌网盘）宝塔式直连授权与定时备份</h2>
+          <div id="gd-sched-info" style="font-size:12px;color:var(--muted);margin-top:3px">后台定时调度线程运行中 · 零第三方中转，直连官方 Google Drive API v3</div>
+        </div>
+        <div class="toolbar">
+          <a class="btn soft sm" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer noopener">打开 Google Cloud 凭据页 ↗</a>
+          <button id="btn-gd-import-file" class="btn soft sm" type="button">导入 credentials.json / Token</button>
+          <input id="gd-json-file" type="file" accept=".json,application/json" hidden>
+        </div>
       </div>
+
+      <div class="guide-box">
+        <b>宝塔式 2 步极简授权指南（零中转、一次授权永久自动续签）：</b><br>
+        ① 在 <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noreferrer noopener">Google Cloud Console</a> 开启 <code>Google Drive API</code>，在「凭据 → 创建 OAuth 客户端 ID」选择 <b>Web 应用</b>（或桌面应用），下载 <code>credentials.json</code> 直接点击右上角<b>「导入 credentials.json」</b>自动填入，或手动粘贴 Client ID / Secret；<br>
+        ② 若使用<b>站内自动回调模式（推荐，同宝塔体验）</b>，请将下方本机回调地址添加到 Google OAuth 客户端的「已获授权的重定向 URI」，点击「一键打开 Google 授权」同意后自动跳回本站完成保存，<b>无需手动复制任何链接或 code</b>！
+        <div class="copy-row">
+          <span class="badge info">本机站内回调 URI</span>
+          <code id="gd-callback-uri">正在计算当前站点回调地址…</code>
+          <button id="btn-copy-cb" class="btn soft sm" type="button">复制回调地址</button>
+        </div>
+      </div>
+
+      <!-- Quick paste JSON box (collapsible) -->
+      <details style="margin-bottom:14px">
+        <summary style="cursor:pointer;font-size:12.5px;color:var(--accent);font-weight:600">已有宝塔谷歌网盘 Token / rclone JSON / credentials.json 文本？点此粘贴一键解析导入</summary>
+        <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px">
+          <textarea id="gd-json-text" placeholder='粘贴 Google Cloud 下载的 credentials.json，或包含 client_id / client_secret / refresh_token 的 JSON 文本…'></textarea>
+          <div class="toolbar">
+            <button id="btn-gd-parse-text" class="btn sm" type="button">解析并自动填入（含 Refresh Token 时自动保存）</button>
+          </div>
+        </div>
+      </details>
+
       <div class="field-grid" style="margin-bottom:14px">
         <div><label>Google OAuth Client ID</label><input id="gd-cid" placeholder="xxx.apps.googleusercontent.com"></div>
         <div><label>Google OAuth Client Secret</label><input id="gd-csec" type="password" autocomplete="new-password" placeholder="未修改保留原值"></div>
+
         <div class="full">
-          <label>OAuth 授权码快捷换取（可选：已有 Refresh Token 可跳过）</label>
+          <label>选择授权方式（已有 Refresh Token 可直接跳过此步）</label>
+          <div class="mode-switch">
+            <div class="mode-card active" data-gdmode="callback">
+              <strong>模式 A：站内自动回调（推荐 · 类宝塔一键完成）</strong>
+              <small>需把上方「本机站内回调 URI」填入 Google Web 应用客户端；打开授权页同意后自动回传保存</small>
+            </div>
+            <div class="mode-card" data-gdmode="localhost">
+              <strong>模式 B：桌面应用粘贴地址（免配回调域名）</strong>
+              <small>创建「桌面应用」客户端；授权后浏览器跳转到 <code>http://localhost/?code=...</code>，复制整段网址粘贴到下方换取</small>
+            </div>
+          </div>
           <div class="toolbar">
-            <button id="btn-gd-authurl" class="btn soft sm" type="button">① 生成 Google 授权链接</button>
-            <input id="gd-code" placeholder="② 粘贴授权后跳转的 http://localhost/?code=... 或纯 code" style="flex:1;height:32px">
-            <button id="btn-gd-exchange" class="btn sm" type="button">③ 换取 Refresh Token</button>
+            <button id="btn-gd-authurl" class="btn sm" type="button">① 打开 Google 授权页</button>
+            <input id="gd-code" placeholder="模式 B：粘贴授权后跳转的 http://localhost/?code=... 或纯 code" style="flex:1;height:32px;display:none">
+            <button id="btn-gd-exchange" class="btn soft sm" type="button" style="display:none">② 换取并保存 Refresh Token</button>
           </div>
         </div>
-        <div class="full"><label>Refresh Token（永久令牌）</label><input id="gd-rt" type="password" autocomplete="new-password" placeholder="换取后自动填入，或手动粘贴"></div>
+
+        <div class="full"><label>Refresh Token（永久令牌 · 授权成功后自动填入保存）</label><input id="gd-rt" type="password" autocomplete="new-password" placeholder="授权后自动保存，也可手动粘贴"></div>
         <div><label>谷歌网盘备份目录名称（留空 Folder ID 时自动创建）</label><input id="gd-fname" value="Mailu-Notes-Backups"></div>
         <div><label>指定 Folder ID（可选，留空自动识别）</label><input id="gd-fid" placeholder="留空自动在网盘根目录创建 Mailu-Notes-Backups"></div>
         <div><label>定时自动备份周期</label><select id="gd-schedule"><option value="off">关闭（仅手动备份）</option><option value="6h">每 6 小时自动备份</option><option value="daily">每天自动备份</option><option value="weekly">每周自动备份</option></select></div>
@@ -241,7 +369,7 @@ body.flow-tools .tabs button.tab-btn.active{color:var(--accent)!important;border
       <div class="toolbar">
         <button id="btn-save-gd" class="btn" type="button">保存 Google Drive 配置</button>
         <button id="btn-test-gd" class="btn soft" type="button">测试网盘连接与余量</button>
-        <button id="btn-backup-gd" class="btn" type="button" style="background:var(--ok);border-color:var(--ok)">立即全量备份到谷歌网盘</button>
+        <button id="btn-backup-gd" class="btn ok" type="button">立即全量备份到谷歌网盘</button>
         <span id="gd-msg" style="font-size:12.5px;color:var(--muted)"></span>
       </div>
     </div>
@@ -271,7 +399,10 @@ const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtSize=b=>{b=Number(b)||0;const u=['B','KB','MB','GB'];let i=0;while(b>=1024&&i<u.length-1){b/=1024;i++}return b.toFixed(i?2:0)+' '+u[i]};
 const base=location.pathname.endsWith('/')?'../api/notes-admin/':'./api/notes-admin/';
-let data=null,selectedUsers=new Set(),selectedGd=new Set(),activeBackend='local',migPoll=null;
+const callbackUri=new URL(base+'gdrive/callback',location.href).href;
+$('#gd-callback-uri').textContent=callbackUri;
+
+let data=null,selectedUsers=new Set(),selectedGd=new Set(),selectedRb=new Set(),activeBackend='local',gdMode='callback',migPoll=null;
 
 async function api(path,options){
   const r=await fetch(base+path,Object.assign({credentials:'same-origin',cache:'no-store'},options||{}));
@@ -281,19 +412,68 @@ async function api(path,options){
 }
 function setMsg(txt,kind=''){const el=$('#status-msg');el.textContent=txt;el.className='status-msg'+(kind?' '+kind:'')}
 
-$$('.tab-btn').forEach(b=>b.onclick=()=>{
-  $$('.tab-btn').forEach(x=>x.classList.toggle('active',x===b));
-  $$('.tab-pane').forEach(x=>x.classList.toggle('active',x.id==='pane-'+b.dataset.tab));
-  if(b.dataset.tab==='gdrive'&&data?.storage_config?.gdrive?.has_refresh_token)loadGdBackups();
-});
+function activateTab(tab){
+  $$('.tab-btn').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));
+  $$('.tab-pane').forEach(x=>x.classList.toggle('active',x.id==='pane-'+tab));
+  if(tab==='gdrive'&&data?.storage_config?.gdrive?.has_refresh_token)loadGdBackups();
+}
+$$('.tab-btn').forEach(b=>b.onclick=()=>activateTab(b.dataset.tab));
 
 function selectBackendCard(b){
   activeBackend=b;
   $$('.backend-card').forEach(c=>c.classList.toggle('active',c.dataset.backend===b));
-  $('#cfg-s3-box').style.display=b==='s3'?'grid':'none';
-  $('#cfg-webdav-box').style.display=b==='webdav'?'grid':'none';
+  $('#cfg-s3-box').style.display=b==='s3'?'block':'none';
+  $('#cfg-webdav-box').style.display=b==='webdav'?'block':'none';
 }
 $$('.backend-card').forEach(c=>c.onclick=()=>selectBackendCard(c.dataset.backend));
+
+// S3 / WebDAV Provider Presets
+const S3_PRESETS={
+  r2:{endpoint:'https://<你的AccountID>.r2.cloudflarestorage.com',region:'auto',path_style:true,hint:'<b>Cloudflare R2 填写规则：</b>在 Cloudflare 控制台 → R2 → 概览右侧复制 Account ID，Endpoint 填 <code>https://&lt;AccountID&gt;.r2.cloudflarestorage.com</code>；Region 填 <code>auto</code>；务必勾选 Path-Style；在「管理 R2 API 令牌」创建具有对象读写权限的 Key。'},
+  oss:{endpoint:'https://oss-cn-hongkong.aliyuncs.com',region:'oss-cn-hongkong',path_style:false,hint:'<b>阿里云 OSS 填写规则：</b>Endpoint 填对应地域外网节点（如 <code>https://oss-cn-hongkong.aliyuncs.com</code>），Bucket 单独填在下方；<b>建议取消勾选 Path-Style</b>（使用 Virtual-Hosted 模式）。'},
+  cos:{endpoint:'https://cos.ap-hongkong.myqcloud.com',region:'ap-hongkong',path_style:false,hint:'<b>腾讯云 COS 填写规则：</b>Endpoint 填 <code>https://cos.&lt;地域&gt;.myqcloud.com</code>，Bucket 填带 APPID 的完整桶名（如 <code>mailu-1250000000</code>），<b>取消勾选 Path-Style</b>。'},
+  b2:{endpoint:'https://s3.us-west-004.backblazeb2.com',region:'us-west-004',path_style:true,hint:'<b>Backblaze B2 填写规则：</b>在 B2 Bucket 详情复制 S3 Compatible Endpoint（如 <code>https://s3.us-west-004.backblazeb2.com</code>），Region 填中间地域段，勾选 Path-Style。'},
+  minio:{endpoint:'https://s3.your-server.com:9000',region:'us-east-1',path_style:true,hint:'<b>自建 MinIO 填写规则：</b>填写 MinIO API 地址（非控制台端口），Region 默认填 <code>us-east-1</code>，勾选 Path-Style。'},
+  aws:{endpoint:'https://s3.ap-southeast-1.amazonaws.com',region:'ap-southeast-1',path_style:false,hint:'<b>AWS S3 填写规则：</b>填写对应区域 S3 Endpoint，Region 与区域一致，取消勾选 Path-Style。'}
+};
+const WD_PRESETS={
+  alist:{url:'https://你的Alist域名/dav/mailu-notes',hint:'<b>Alist / OpenList 规则：</b>地址必须包含 <code>/dav/</code> 路径前缀，如 <code>https://pan.example.com/dav/mailu-notes</code>；在 Alist 后台给该用户勾选「WebDAV 读取 + WebDAV 管理」权限。'},
+  nextcloud:{url:'https://你的Nextcloud域名/remote.php/dav/files/用户名/mailu-notes',hint:'<b>Nextcloud 规则：</b>地址格式固定为 <code>https://域名/remote.php/dav/files/&lt;用户名&gt;/&lt;目录&gt;</code>，密码推荐在 Nextcloud「安全 → 设备与应用密码」生成专用令牌。'},
+  vps:{url:'https://另一台VPS域名/webdav/mailu-notes',hint:'<b>自建 Nginx / 宝塔 WebDAV 规则：</b>需在目标服务器开启 <code>dav_methods PUT DELETE MKCOL COPY MOVE; dav_ext_methods PROPFIND OPTIONS;</code> 并配置 Basic Auth 账号密码。'}
+};
+$$('[data-s3-preset]').forEach(b=>b.onclick=()=>{
+  const p=S3_PRESETS[b.dataset.s3Preset];if(!p)return;
+  $('#s3-endpoint').value=p.endpoint;$('#s3-region').value=p.region;$('#s3-pathstyle').checked=p.path_style;
+  $('#s3-rule-hint').innerHTML=p.hint;
+  setMsg(`已载入 ${b.textContent} 参数模板，请替换占位符与密钥后点击「真实读写回环测试」`,'ok');
+});
+$$('[data-wd-preset]').forEach(b=>b.onclick=()=>{
+  const p=WD_PRESETS[b.dataset.wdPreset];if(!p)return;
+  $('#wd-url').value=p.url;$('#wd-rule-hint').innerHTML=p.hint;
+  setMsg(`已载入 ${b.textContent} 地址规则，请替换域名与账号后点击「真实读写回环测试」`,'ok');
+});
+
+// Google Drive Auth Mode Switch
+function setGdMode(m){
+  gdMode=m;
+  $$('[data-gdmode]').forEach(c=>c.classList.toggle('active',c.dataset.gdmode===m));
+  $('#gd-code').style.display=m==='localhost'?'block':'none';
+  $('#btn-gd-exchange').style.display=m==='localhost'?'inline-flex':'none';
+  $('#btn-gd-authurl').textContent=m==='callback'?'① 一键打开 Google 授权（自动回填保存）':'① 打开 Google 授权页（手动粘贴跳转 URL）';
+}
+$$('[data-gdmode]').forEach(c=>c.onclick=()=>setGdMode(c.dataset.gdmode));
+setGdMode('callback');
+
+$('#btn-copy-cb').onclick=()=>{
+  navigator.clipboard.writeText(callbackUri).then(()=>setMsg('已复制站内回调地址，请粘贴到 Google OAuth 客户端的重定向 URI 中','ok')).catch(()=>prompt('复制以下回调地址：',callbackUri));
+};
+
+window.addEventListener('message',e=>{
+  if(e.origin===location.origin&&e.data?.type==='mc-gdrive-ok'){
+    setMsg('Google Drive 授权成功，Refresh Token 已自动保存！','ok');
+    loadOverview().then(()=>loadGdBackups());
+  }
+});
 
 function renderUsers(){
   const dom=$('#u-filter-dom').value,q=($('#u-filter-q').value||'').trim().toLowerCase();
@@ -329,8 +509,21 @@ function renderOverview(j){
   else if(s.disk?.warning)$('#kpi-disk').textContent=s.disk.warning;
   const bMap={local:'本地存储',s3:'S3 / R2 对象存储',webdav:'WebDAV 远端存储'};
   $('#kpi-backend').textContent=bMap[s.active_backend]||s.active_backend;
+  $('#active-backend-badge').textContent='当前生效：'+(bMap[s.active_backend]||s.active_backend);
+
   const gd=j.storage_config?.gdrive||{};
-  $('#kpi-gdrive').textContent=gd.last_backup_at?`上次备份：${new Date(gd.last_backup_at*1000).toLocaleString()} (${gd.last_status})`:(gd.has_refresh_token?'Google Drive 已授权，待备份':'Google Drive 未配置');
+  $('#kpi-gdrive').textContent=gd.last_backup_at?`谷歌网盘：${new Date(gd.last_backup_at*1000).toLocaleString()} (${gd.last_status})`:(gd.has_refresh_token?'Google Drive 已授权，待备份':'Google Drive 未配置');
+  $('#gd-sched-info').textContent=`调度器状态：${gd.enabled&&gd.schedule!=='off'?('已开启 ('+gd.schedule+')'):'手动模式'}${gd.last_backup_at?' · 上次备份 '+new Date(gd.last_backup_at*1000).toLocaleString()+' ['+(gd.last_status||'ok')+']':''}${gd.last_error?' · 上次异常：'+gd.last_error:''}`;
+
+  const rb=j.storage_config?.remote_backup||{};
+  $('#rb-target').value=rb.target||(s.active_backend==='webdav'?'webdav':'s3');
+  $('#rb-schedule').value=rb.schedule||'off';
+  $('#rb-keep').value=rb.keep_count||10;
+  $('#rb-enabled').checked=!!rb.enabled;
+  $('#rb-inc-files').checked=rb.include_files!==false;
+  if(rb.last_backup_at){
+    $('#rb-last-info').textContent=`上次远端快照 (${(rb.target||'').toUpperCase()})：${new Date(rb.last_backup_at*1000).toLocaleString()} · 状态 ${rb.last_status||'ok'}${rb.last_error?' · '+rb.last_error:''}`;
+  }
 
   const gp=j.global_policy||{};
   $('#g-enabled').value=gp.default_enabled?'1':'0';
@@ -351,7 +544,6 @@ function renderOverview(j){
   $('#u-filter-dom').value=curDom;
   renderUsers();
 
-  // Fill Storage & GDrive config
   const sc=j.storage_config||{};
   selectBackendCard(sc.backend||'local');
   $('#st-max-total').value=sc.max_total_mb||1024;
@@ -387,8 +579,40 @@ async function loadOverview(){
   try{
     const j=await api('overview');
     renderOverview(j);
-    setMsg('云笔记与存储备份状态已同步','ok');
+    const qs=new URLSearchParams(location.search);
+    if(qs.get('gd_ok')==='1'){
+      activateTab('gdrive');
+      setMsg('Google Drive 授权回调已完成，Refresh Token 已自动保存！','ok');
+      history.replaceState(null,'',location.pathname+'?tab=gdrive');
+    }else if(qs.get('tab')){
+      activateTab(qs.get('tab'));
+      setMsg('云笔记与存储备份状态已同步','ok');
+    }else{
+      setMsg('云笔记与存储备份状态已同步','ok');
+    }
   }catch(e){setMsg(e.message,'err')}
+}
+
+async function loadRemoteBackups(){
+  const target=$('#rb-target').value;
+  $('#rb-msg').textContent='正在读取远端快照列表…';$('#rb-msg').style.color='var(--muted)';
+  try{
+    const j=await api('remote/backups?target='+encodeURIComponent(target));
+    const arr=j.backups||[];
+    selectedRb.clear();
+    $('#rb-rows').innerHTML=arr.length?arr.map(f=>`<tr>
+      <td><input type="checkbox" data-rbchk="${esc(f.key)}"></td>
+      <td><b>${esc(f.name)}</b> <span style="font-size:11.5px;color:var(--muted)">(${esc(f.key)})</span></td>
+      <td>${fmtSize(f.size)}</td>
+      <td>${esc(f.modified||'—')}</td>
+      <td style="white-space:nowrap">
+        <button class="btn soft sm" data-rb-restore="${esc(f.key)}" data-rb-name="${esc(f.name)}">从此快照还原</button>
+        <button class="btn danger sm" data-rb-del="${esc(f.key)}">删除</button>
+      </td>
+    </tr>`).join(''):`<tr><td colspan="5" style="text-align:center;padding:22px;color:var(--muted)">远端 ${target.toUpperCase()} 的 _backups/ 目录中暂无快照文件</td></tr>`;
+    $('#btn-rb-batch-del').disabled=true;
+    $('#rb-msg').textContent=`已刷新远端 ${target.toUpperCase()} 快照（共 ${arr.length} 份）`;$('#rb-msg').style.color='var(--ok)';
+  }catch(e){$('#rb-msg').textContent=e.message;$('#rb-msg').style.color='var(--danger)'}
 }
 
 async function loadGdBackups(){
@@ -416,6 +640,8 @@ function pollMigration(){
     try{
       const m=await api('storage/migrate/status');
       $('#mig-status').textContent=`状态：${m.status} · 进度 ${m.done}/${m.total}（跳过 ${m.skipped}，失败 ${m.failed}，已迁移 ${fmtSize(m.bytes_moved)}）`;
+      const errEl=$('#mig-errors');
+      if(m.errors&&m.errors.length){errEl.style.display='block';errEl.textContent=m.errors.join('\n')}else{errEl.style.display='none'}
       if(!m.running){clearInterval(migPoll);migPoll=null;loadOverview()}
     }catch(_){clearInterval(migPoll);migPoll=null}
   },1200);
@@ -428,6 +654,7 @@ $('#u-filter-q').oninput=renderUsers;
 $('#btn-save-global').onclick=async()=>{
   try{await api('policy/global',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({default_enabled:$('#g-enabled').value==='1',default_quota_mb:Number($('#g-quota').value),default_max_file_mb:Number($('#g-maxfile').value)})});await loadOverview();setMsg('全局默认策略已保存','ok')}catch(e){setMsg(e.message,'err')}
 };
+
 document.addEventListener('click',async e=>{
   const ds=e.target.closest('[data-dsave]');
   if(ds){
@@ -458,6 +685,19 @@ document.addEventListener('click',async e=>{
   if(up){
     if(!confirm(`确定永久清空邮箱 ${up.dataset.upurge} 的全部云笔记与文件吗？此操作不可恢复。`))return;
     try{const j=await api('users/data',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({mailboxes:[up.dataset.upurge],confirm:true})});await loadOverview();setMsg(`已清空 ${up.dataset.upurge}：删除 ${j.deleted_notes} 篇笔记、${j.deleted_files} 个文件`,'ok')}catch(err){setMsg(err.message,'err')}
+    return;
+  }
+  const rbr=e.target.closest('[data-rb-restore]');
+  if(rbr){
+    if(!confirm(`确定从远端快照「${rbr.dataset.rbName}」拉取并恢复数据吗？（增量合并导入）`))return;
+    $('#rb-msg').textContent='正在从远端下载并还原快照…';
+    try{const j=await api('remote/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:$('#rb-target').value,key:rbr.dataset.rbRestore})});$('#rb-msg').textContent=`还原成功：导入 ${j.notes} 篇笔记、${j.files} 个文件`;$('#rb-msg').style.color='var(--ok)';await loadOverview()}catch(err){$('#rb-msg').textContent=err.message;$('#rb-msg').style.color='var(--danger)'}
+    return;
+  }
+  const rbd=e.target.closest('[data-rb-del]');
+  if(rbd){
+    if(!confirm('确定从远端存储永久删除该快照文件吗？'))return;
+    try{await api('remote/backups',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:$('#rb-target').value,keys:[rbd.dataset.rbDel]})});await loadRemoteBackups();setMsg('已删除远端快照','ok')}catch(err){setMsg(err.message,'err')}
     return;
   }
   const gdr=e.target.closest('[data-gd-restore]');
@@ -503,9 +743,37 @@ $('#btn-save-storage').onclick=async()=>{
   try{await api('storage/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readStoragePayload())});await loadOverview();setMsg('实时存储配置已保存生效','ok')}catch(e){setMsg(e.message,'err')}
 };
 $('#btn-test-storage').onclick=async()=>{
-  $('#storage-test-msg').textContent='正在执行读写回环测试…';$('#storage-test-msg').style.color='var(--muted)';
-  try{const j=await api('storage/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readStoragePayload())});$('#storage-test-msg').textContent=j.latency_ms?`连通且读写校验通过 (${j.latency_ms} ms)`:`本地存储正常（剩余 ${j.free_gb} GB）`;$('#storage-test-msg').style.color='var(--ok)'}catch(e){$('#storage-test-msg').textContent=e.message;$('#storage-test-msg').style.color='var(--danger)'}
+  $('#storage-test-msg').textContent='正在执行真实读写回环测试…';$('#storage-test-msg').style.color='var(--muted)';
+  try{const j=await api('storage/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readStoragePayload())});$('#storage-test-msg').textContent=j.latency_ms?`连通且 PUT/GET/DELETE 校验通过 (${j.latency_ms} ms)`:`本地存储正常（剩余 ${j.free_gb} GB）`;$('#storage-test-msg').style.color='var(--ok)'}catch(e){$('#storage-test-msg').textContent=e.message;$('#storage-test-msg').style.color='var(--danger)'}
 };
+
+// Remote Snapshot handlers
+$('#btn-save-rb').onclick=async()=>{
+  try{
+    await api('storage/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({remote_backup:{
+      enabled:$('#rb-enabled').checked,target:$('#rb-target').value,schedule:$('#rb-schedule').value,
+      keep_count:Number($('#rb-keep').value||10),include_files:$('#rb-inc-files').checked
+    }})});
+    await loadOverview();$('#rb-msg').textContent='远端快照定时计划已保存';$('#rb-msg').style.color='var(--ok)';
+  }catch(e){$('#rb-msg').textContent=e.message;$('#rb-msg').style.color='var(--danger)'}
+};
+$('#btn-rb-now').onclick=async()=>{
+  $('#btn-rb-now').disabled=true;$('#rb-msg').textContent='正在打包全站云笔记并上传至远端存储…';$('#rb-msg').style.color='var(--muted)';
+  try{
+    const j=await api('remote/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:$('#rb-target').value,include_files:$('#rb-inc-files').checked})});
+    $('#rb-msg').textContent=`快照备份成功：${j.name} (${fmtSize(j.stats?.size)}，耗时 ${j.elapsed_ms} ms)`;$('#rb-msg').style.color='var(--ok)';
+    await loadOverview();await loadRemoteBackups();
+  }catch(e){$('#rb-msg').textContent=e.message;$('#rb-msg').style.color='var(--danger)'}finally{$('#btn-rb-now').disabled=false}
+};
+$('#btn-rb-list').onclick=loadRemoteBackups;
+$('#rb-rows').onchange=e=>{const c=e.target.closest('[data-rbchk]');if(!c)return;if(c.checked)selectedRb.add(c.dataset.rbchk);else selectedRb.delete(c.dataset.rbchk);$('#btn-rb-batch-del').disabled=!selectedRb.size};
+$('#rb-all').onchange=e=>{selectedRb.clear();$$('[data-rbchk]').forEach(c=>{c.checked=e.target.checked;if(e.target.checked)selectedRb.add(c.dataset.rbchk)});$('#btn-rb-batch-del').disabled=!selectedRb.size};
+$('#btn-rb-batch-del').onclick=async()=>{
+  const keys=[...selectedRb];if(!keys.length)return;
+  if(!confirm(`确定从远端存储永久删除所选 ${keys.length} 份快照吗？`))return;
+  try{await api('remote/backups',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:$('#rb-target').value,keys})});await loadRemoteBackups();setMsg(`已删除 ${keys.length} 份远端快照`,'ok')}catch(e){setMsg(e.message,'err')}
+};
+
 $('#btn-start-migrate').onclick=async()=>{
   const target=$('#mig-target').value,del=$('#mig-del-src').checked;
   if(!confirm(`确认将所有已上传文件迁移到 ${target} 吗？${del?'（迁移校验通过后将删除源端副本）':''}`))return;
@@ -519,15 +787,40 @@ $('#import-all-input').onchange=async e=>{
   try{const r=await fetch(base+'import-all',{method:'POST',body:fd,credentials:'same-origin'});const j=await r.json();if(!r.ok)throw Error(j.error||r.statusText);await loadOverview();setMsg(`全量导入完成：${j.notebooks} 个笔记本、${j.notes} 篇文档、${j.files} 个文件`,'ok')}catch(err){setMsg(err.message,'err')}
 };
 
-// Google Drive handlers
+// Google Drive JSON Import & OAuth handlers
+async function parseAndApplyGdJson(rawText){
+  try{
+    const j=await api('gdrive/parse-json',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({json_text:rawText,auto_save:true})});
+    if(j.client_id)$('#gd-cid').value=j.client_id;
+    if(j.has_client_secret)$('#gd-csec').value='********';
+    if(j.has_refresh_token)$('#gd-rt').value='********';
+    if(j.kind==='installed')setGdMode('localhost');
+    else if(j.kind==='web')setGdMode('callback');
+    $('#gd-msg').textContent=`解析成功 (${j.kind}) 并已自动保存${j.has_refresh_token?'（含永久 Refresh Token，可直接测试连接）':'，请点击「打开 Google 授权页」完成授权'}`;
+    $('#gd-msg').style.color='var(--ok)';
+    await loadOverview();
+  }catch(e){$('#gd-msg').textContent=e.message;$('#gd-msg').style.color='var(--danger)'}
+}
+$('#btn-gd-import-file').onclick=()=>$('#gd-json-file').click();
+$('#gd-json-file').onchange=async e=>{const f=e.target.files?.[0];e.target.value='';if(!f)return;parseAndApplyGdJson(await f.text())};
+$('#btn-gd-parse-text').onclick=()=>parseAndApplyGdJson($('#gd-json-text').value);
+
 function readGdrivePayload(){
   return {gdrive:{enabled:$('#gd-enabled').checked,client_id:$('#gd-cid').value.trim(),client_secret:$('#gd-csec').value,refresh_token:$('#gd-rt').value,folder_name:$('#gd-fname').value.trim()||'Mailu-Notes-Backups',folder_id:$('#gd-fid').value.trim(),schedule:$('#gd-schedule').value,keep_count:Number($('#gd-keep').value||10),include_files:$('#gd-inc-files').checked}};
 }
 $('#btn-gd-authurl').onclick=async()=>{
-  try{const j=await api('gdrive/auth-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_id:$('#gd-cid').value.trim()})});window.open(j.url,'_blank','noopener,noreferrer');$('#gd-msg').textContent='已打开 Google 授权页，请完成授权后将跳转 URL 或 code 粘贴到输入框';$('#gd-msg').style.color='var(--accent)'}catch(e){$('#gd-msg').textContent=e.message;$('#gd-msg').style.color='var(--danger)'}
+  try{
+    const payload={mode:gdMode,client_id:$('#gd-cid').value.trim(),client_secret:$('#gd-csec').value,redirect_uri:gdMode==='callback'?callbackUri:'http://localhost'};
+    const j=await api('gdrive/auth-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    window.open(j.url,'_blank','noopener,noreferrer');
+    $('#gd-msg').textContent=gdMode==='callback'
+      ?'已打开 Google 授权页，同意授权后将自动跳回本站并保存 Refresh Token（请确保已把上方回调 URI 加入 Google 控制台）'
+      :'已打开 Google 授权页，请完成授权后将跳转地址 http://localhost/?code=... 粘贴到右侧输入框';
+    $('#gd-msg').style.color='var(--accent)';
+  }catch(e){$('#gd-msg').textContent=e.message;$('#gd-msg').style.color='var(--danger)'}
 };
 $('#btn-gd-exchange').onclick=async()=>{
-  try{const j=await api('gdrive/exchange-code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_id:$('#gd-cid').value.trim(),client_secret:$('#gd-csec').value,code:$('#gd-code').value.trim()})});$('#gd-rt').value='********';$('#gd-code').value='';$('#gd-msg').textContent='Refresh Token 换取并自动保存成功！可点击「测试网盘连接」验证';$('#gd-msg').style.color='var(--ok)';await loadOverview()}catch(e){$('#gd-msg').textContent=e.message;$('#gd-msg').style.color='var(--danger)'}
+  try{const j=await api('gdrive/exchange-code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_id:$('#gd-cid').value.trim(),client_secret:$('#gd-csec').value,code:$('#gd-code').value.trim(),redirect_uri:'http://localhost'})});$('#gd-rt').value='********';$('#gd-code').value='';$('#gd-msg').textContent='Refresh Token 换取并自动保存成功！可点击「测试网盘连接」验证';$('#gd-msg').style.color='var(--ok)';await loadOverview()}catch(e){$('#gd-msg').textContent=e.message;$('#gd-msg').style.color='var(--danger)'}
 };
 $('#btn-save-gd').onclick=async()=>{
   try{await api('storage/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readGdrivePayload())});await loadOverview();$('#gd-msg').textContent='Google Drive 备份配置已保存';$('#gd-msg').style.color='var(--ok)'}catch(e){$('#gd-msg').textContent=e.message;$('#gd-msg').style.color='var(--danger)'}

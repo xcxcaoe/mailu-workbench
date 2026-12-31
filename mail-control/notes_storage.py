@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -19,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 STORAGE_CONFIG_PATH = Path(
@@ -47,6 +49,17 @@ STORAGE_DEFAULTS = {
         "username": "",
         "password": "",
     },
+    "remote_backup": {
+        "enabled": False,
+        "target": "s3",  # s3 | webdav
+        "schedule": "off",  # off | 6h | daily | weekly
+        "keep_count": 10,
+        "include_files": True,
+        "last_backup_at": 0,
+        "last_status": "",
+        "last_error": "",
+        "last_key": "",
+    },
     "gdrive": {
         "enabled": False,
         "client_id": "",
@@ -67,6 +80,8 @@ STORAGE_DEFAULTS = {
 
 _CFG_LOCK = threading.RLock()
 _MIGRATE_LOCK = threading.Lock()
+_OAUTH_STATES = {}
+_OAUTH_STATES_LOCK = threading.Lock()
 _MIGRATE_STATE = {
     "running": False,
     "target": "",
@@ -195,6 +210,28 @@ def save_storage_config(payload: dict) -> dict:
                     raise ValueError("WebDAV 密码包含非法字符")
                 cur["webdav"]["password"] = pw
 
+        if isinstance(payload.get("remote_backup"), dict):
+            rb = payload["remote_backup"]
+            if "enabled" in rb:
+                cur["remote_backup"]["enabled"] = bool(rb["enabled"])
+            if "include_files" in rb:
+                cur["remote_backup"]["include_files"] = bool(rb["include_files"])
+            if "target" in rb:
+                t = str(rb["target"] or "s3").strip().lower()
+                if t not in {"s3", "webdav"}:
+                    raise ValueError("远端快照目标仅支持 s3 或 webdav")
+                cur["remote_backup"]["target"] = t
+            if "schedule" in rb:
+                sch = str(rb["schedule"] or "off").strip().lower()
+                if sch not in {"off", "6h", "daily", "weekly"}:
+                    raise ValueError("远端快照自动备份周期无效")
+                cur["remote_backup"]["schedule"] = sch
+            if "keep_count" in rb:
+                kc = int(rb["keep_count"])
+                if not 1 <= kc <= 100:
+                    raise ValueError("远端快照保留份数必须在 1–100 之间")
+                cur["remote_backup"]["keep_count"] = kc
+
         if isinstance(payload.get("gdrive"), dict):
             gd = payload["gdrive"]
             for fld in ("client_id", "folder_id", "folder_name"):
@@ -247,6 +284,19 @@ def update_gdrive_status(status: str, error: str = "", file_name: str = "", file
             cur["gdrive"]["folder_id"] = folder_id
         cur["gdrive"]["last_status"] = status
         cur["gdrive"]["last_error"] = str(error or "")[:500]
+        _atomic_write_json(STORAGE_CONFIG_PATH, cur, 0o600)
+
+
+def update_remote_backup_status(target: str, status: str, error: str = "", key: str = ""):
+    with _CFG_LOCK:
+        cur = load_storage_config(mask_secrets=False)
+        if target in {"s3", "webdav"}:
+            cur["remote_backup"]["target"] = target
+        if status == "ok":
+            cur["remote_backup"]["last_backup_at"] = time.time()
+            cur["remote_backup"]["last_key"] = key
+        cur["remote_backup"]["last_status"] = status
+        cur["remote_backup"]["last_error"] = str(error or "")[:500]
         _atomic_write_json(STORAGE_CONFIG_PATH, cur, 0o600)
 
 
@@ -385,6 +435,48 @@ class S3Client:
             if "HTTP 404" not in str(exc):
                 raise
 
+    def list_objects(self, sub_prefix: str = "", max_keys: int = 100) -> list:
+        full_prefix = self.prefix + str(sub_prefix or "").lstrip("/")
+        params = [
+            ("list-type", "2"),
+            ("max-keys", str(min(200, max(1, int(max_keys))))),
+        ]
+        if full_prefix:
+            params.append(("prefix", full_prefix))
+        params.sort(key=lambda x: x[0])
+        query = "&".join(f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}" for k, v in params)
+        _, raw, _ = self.request("GET", "", query=query, timeout=45)
+        items = []
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as exc:
+            raise ValueError(f"解析 S3 列表 XML 失败：{exc}") from exc
+        for el in root.iter():
+            if el.tag.endswith("Contents"):
+                k_val, sz_val, lm_val = "", 0, ""
+                for ch in el:
+                    t = ch.tag.rsplit("}", 1)[-1]
+                    if t == "Key":
+                        k_val = ch.text or ""
+                    elif t == "Size":
+                        try:
+                            sz_val = int(ch.text or 0)
+                        except ValueError:
+                            sz_val = 0
+                    elif t == "LastModified":
+                        lm_val = ch.text or ""
+                if not k_val or k_val.endswith("/"):
+                    continue
+                rel_key = k_val[len(self.prefix):] if self.prefix and k_val.startswith(self.prefix) else k_val
+                items.append({
+                    "key": rel_key,
+                    "name": rel_key.rsplit("/", 1)[-1],
+                    "size": sz_val,
+                    "modified": lm_val,
+                })
+        items.sort(key=lambda x: x.get("modified") or x.get("name") or "", reverse=True)
+        return items
+
     def test_rw(self):
         t0 = time.monotonic()
         probe_key = f"_healthcheck_{int(time.time())}.txt"
@@ -473,6 +565,72 @@ class WebDAVClient:
                 raise ValueError(f"WebDAV 删除失败 (HTTP {exc.code})") from exc
         except urllib.error.URLError as exc:
             raise ValueError(f"无法连接 WebDAV 服务器：{exc.reason}") from exc
+
+    def list_objects(self, sub_prefix: str = "") -> list:
+        sub = str(sub_prefix or "").strip("/")
+        target_url = (self._url(sub) + "/") if sub else (self.base_url + "/")
+        prop_body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<d:propfind xmlns:d="DAV:"><d:prop>'
+            '<d:getcontentlength/><d:getlastmodified/><d:resourcetype/>'
+            '</d:prop></d:propfind>'
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            target_url,
+            data=prop_body,
+            headers=self._headers({"Depth": "1", "Content-Type": "application/xml; charset=utf-8"}),
+            method="PROPFIND",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return []
+            raise ValueError(f"WebDAV 目录查询失败 (HTTP {exc.code})") from exc
+        except urllib.error.URLError as exc:
+            raise ValueError(f"无法连接 WebDAV 服务器：{exc.reason}") from exc
+        items = []
+        base_path = urllib.parse.urlsplit(self.base_url).path.rstrip("/")
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as exc:
+            raise ValueError(f"解析 WebDAV XML 响应失败：{exc}") from exc
+        for el in root.iter():
+            if not el.tag.lower().endswith("response"):
+                continue
+            href, sz, lm, is_col = "", 0, "", False
+            for sub_el in el.iter():
+                t = sub_el.tag.rsplit("}", 1)[-1].lower()
+                if t == "href" and not href:
+                    href = urllib.parse.unquote(sub_el.text or "")
+                elif t == "getcontentlength" and sub_el.text:
+                    try:
+                        sz = int(sub_el.text.strip())
+                    except ValueError:
+                        sz = 0
+                elif t == "getlastmodified" and sub_el.text:
+                    lm = sub_el.text.strip()
+                elif t == "collection":
+                    is_col = True
+            if is_col or not href or href.endswith("/"):
+                continue
+            path_only = urllib.parse.urlsplit(href).path
+            if base_path and path_only.startswith(base_path + "/"):
+                rel_key = path_only[len(base_path) + 1:].lstrip("/")
+            else:
+                name_only = path_only.rstrip("/").rsplit("/", 1)[-1]
+                rel_key = f"{sub}/{name_only}" if sub else name_only
+            if not rel_key or rel_key.rstrip("/") == sub:
+                continue
+            items.append({
+                "key": rel_key,
+                "name": rel_key.rsplit("/", 1)[-1],
+                "size": sz,
+                "modified": lm,
+            })
+        items.sort(key=lambda x: x.get("name") or "", reverse=True)
+        return items
 
     def test_rw(self):
         t0 = time.monotonic()
@@ -679,18 +837,88 @@ class GoogleDriveClient:
         self._token_exp = 0.0
 
     @classmethod
-    def build_auth_url(cls, client_id: str, redirect_uri: str = "http://localhost") -> str:
+    def register_oauth_state(cls, client_id: str, client_secret: str, redirect_uri: str) -> str:
+        token = secrets.token_urlsafe(24)
+        now = time.time()
+        with _OAUTH_STATES_LOCK:
+            for k in list(_OAUTH_STATES.keys()):
+                if now - _OAUTH_STATES[k]["ts"] > 900:
+                    _OAUTH_STATES.pop(k, None)
+            _OAUTH_STATES[token] = {
+                "client_id": str(client_id or "").strip(),
+                "client_secret": str(client_secret or "").strip(),
+                "redirect_uri": str(redirect_uri or "http://localhost").strip(),
+                "ts": now,
+            }
+        return token
+
+    @classmethod
+    def consume_oauth_state(cls, token: str) -> dict:
+        tok = str(token or "").strip()
+        if not tok:
+            raise ValueError("缺少 OAuth state 校验参数，请从管理后台重新发起授权")
+        with _OAUTH_STATES_LOCK:
+            rec = _OAUTH_STATES.pop(tok, None)
+        if not rec or (time.time() - rec["ts"]) > 900:
+            raise ValueError("授权会话已过期（超过 15 分钟），请返回后台重新点击生成授权链接")
+        return rec
+
+    @classmethod
+    def parse_credentials_json(cls, raw_text: str) -> dict:
+        """Accept Google Cloud credentials.json (installed/web), Baota plugin JSON, or rclone JSON."""
+        text = str(raw_text or "").strip()
+        if not text:
+            raise ValueError("请提供 JSON 内容或上传 credentials.json 文件")
+        try:
+            obj = json.loads(text)
+        except ValueError as exc:
+            raise ValueError(f"JSON 格式无效：{exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError("JSON 顶层必须是对象")
+        src = obj.get("installed") or obj.get("web") or obj
+        if not isinstance(src, dict):
+            src = obj
+        cid = str(src.get("client_id") or obj.get("client_id") or "").strip()
+        csec = str(src.get("client_secret") or obj.get("client_secret") or "").strip()
+        rt = str(src.get("refresh_token") or obj.get("refresh_token") or "").strip()
+        # Handle rclone token nested string {"token": "{\"refresh_token\": ...}"}
+        if not rt and isinstance(obj.get("token"), str):
+            try:
+                tok_obj = json.loads(obj["token"])
+                if isinstance(tok_obj, dict):
+                    rt = str(tok_obj.get("refresh_token") or "").strip()
+            except ValueError:
+                pass
+        if not cid and not csec and not rt:
+            raise ValueError("未在 JSON 中找到 client_id、client_secret 或 refresh_token 字段")
+        kind = "web" if "web" in obj else ("installed" if "installed" in obj else "token")
+        return {
+            "ok": True,
+            "kind": kind,
+            "client_id": cid,
+            "client_secret": csec,
+            "refresh_token": rt,
+            "has_client_id": bool(cid),
+            "has_client_secret": bool(csec),
+            "has_refresh_token": bool(rt),
+        }
+
+    @classmethod
+    def build_auth_url(cls, client_id: str, redirect_uri: str = "http://localhost", state: str = "") -> str:
         cid = str(client_id or "").strip()
         if not cid:
             raise ValueError("请先填写 Google OAuth Client ID")
-        params = urllib.parse.urlencode({
+        params_dict = {
             "client_id": cid,
-            "redirect_uri": redirect_uri,
+            "redirect_uri": redirect_uri or "http://localhost",
             "response_type": "code",
             "scope": cls.SCOPE,
             "access_type": "offline",
             "prompt": "consent",
-        })
+        }
+        if state:
+            params_dict["state"] = state
+        params = urllib.parse.urlencode(params_dict)
         return f"https://accounts.google.com/o/oauth2/v2/auth?{params}"
 
     @classmethod

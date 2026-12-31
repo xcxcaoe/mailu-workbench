@@ -9126,7 +9126,7 @@ $('#btn-min-html').onclick=()=>{$('#body').value=$('#body').value.replace(/<!--[
 $('#btn-pv-html').onclick=()=>{const f=$('#html-pv-frame'),show=f.style.display==='none';f.style.display=show?'block':'none';if(show)f.srcdoc=$('#body').value};
 $('#body').addEventListener('input',()=>{if($('#html-pv-frame').style.display!=='none')$('#html-pv-frame').srcdoc=$('#body').value});
 MailUpload.ready.then(()=>{$('#file-summary').textContent=MailUpload.hint()}).catch(e=>status(e.message,'error'));
-api('domains').then(j=>{$('#domain').replaceChildren(...j.domains.map(d=>new Option(d.name,d.name)));ready=j.domains.length>0;updateSender();busyState(false);status(ready?'可以发送':'本站尚未配置发件域名',ready?'muted':'error')}).catch(e=>status(e.message,'error'));
+api('domains').then(j=>{$('#domain').replaceChildren(...j.domains.map(d=>new Option(d.name,d.name)));ready=j.domains.length>0;updateSender();busyState(false);status(ready?'可以发送':'本站尚未配置发件域名',ready?'muted':'error');try{const raw=localStorage.getItem('mc_notes_compose_handoff');if(raw){localStorage.removeItem('mc_notes_compose_handoff');const h=JSON.parse(raw);if(h&&h.html){$('#format').value='html';syncHtmlTools();if(h.subject)$('#subject').value=h.subject;$('#body').value=h.html;const f=$('#html-pv-frame');f.style.display='block';f.srcdoc=h.html;status('已从云笔记自动载入 HTML 模板，请填写发件前缀与收件人后发送','ok')}}}catch(_){}}).catch(e=>status(e.message,'error'));
 </script></body></html>
 """
 
@@ -9635,6 +9635,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(res)
                     return
                 payload = self.read_payload() if int(self.headers.get("Content-Length", "0") or 0) > 0 else {}
+                if sub == "/api/save-marketing-template":
+                    acc = mail_notes.resolve_user_access(user)
+                    if not acc["allowed"] or not acc.get("is_admin"):
+                        raise PermissionError("仅邮局管理员可将云笔记 HTML 块直接存为邮件营销模板")
+                    self.send_json({"ok": True, "template": save_marketing_template(payload)}, HTTPStatus.CREATED)
+                    return
                 if sub == "/api/notebooks":
                     self.send_json(mail_notes.create_notebook(user, payload), HTTPStatus.CREATED)
                     return
@@ -10002,6 +10008,49 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(notes_storage.migration_status())
             elif parsed.path == "/api/notes-admin/gdrive/backups":
                 self.send_json(mail_notes.admin_gdrive_list_backups())
+            elif parsed.path == "/api/notes-admin/gdrive/callback":
+                err_q = query.get("error", [""])[0]
+                code_q = query.get("code", [""])[0]
+                state_q = query.get("state", [""])[0]
+                try:
+                    if err_q:
+                        raise ValueError(f"Google 拒绝或取消授权：{err_q}")
+                    rec = notes_storage.GoogleDriveClient.consume_oauth_state(state_q)
+                    res = notes_storage.GoogleDriveClient.exchange_code(
+                        rec["client_id"], rec["client_secret"], code_q, redirect_uri=rec["redirect_uri"]
+                    )
+                    notes_storage.save_storage_config({"gdrive": {
+                        "client_id": rec["client_id"],
+                        "client_secret": rec["client_secret"],
+                        "refresh_token": res["refresh_token"],
+                    }})
+                    ok_html = (
+                        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+                        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                        "<title>Google Drive 授权成功</title>"
+                        "<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f8fafc;color:#1e293b;font:14px/1.6 system-ui,sans-serif}"
+                        ".card{max-width:460px;padding:28px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;text-align:center;box-shadow:0 8px 24px rgba(15,23,42,.08)}"
+                        "h2{margin:8px 0;color:#059669}a{display:inline-block;margin-top:14px;padding:9px 18px;border-radius:8px;background:#4f6ef7;color:#fff;text-decoration:none;font-weight:600}</style>"
+                        "</head><body><div class='card'><div style='font-size:36px'>✅</div><h2>Google Drive 授权成功</h2>"
+                        "<p>永久 Refresh Token 已自动加密保存到服务器，3 秒后将返回云笔记备份管理页…</p>"
+                        "<a href='/admin/mail-control/notes/?tab=gdrive&gd_ok=1'>立即返回后台</a></div>"
+                        "<script>try{if(window.opener&&!window.opener.closed){window.opener.postMessage({type:'mc-gdrive-ok'},location.origin)}}catch(e){}"
+                        "setTimeout(function(){location.replace('/admin/mail-control/notes/?tab=gdrive&gd_ok=1')},2200);</script></body></html>"
+                    )
+                    self.send_content(ok_html.encode("utf-8"), "text/html; charset=utf-8")
+                except Exception as exc:
+                    err_html = (
+                        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>Google Drive 授权失败</title>"
+                        "<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f8fafc;color:#1e293b;font:14px/1.6 system-ui,sans-serif}"
+                        ".card{max-width:500px;padding:28px;background:#fff;border:1px solid #fecdd3;border-radius:12px;text-align:center}"
+                        "h2{margin:8px 0;color:#e11d48}pre{text-align:left;background:#fff1f2;padding:10px;border-radius:8px;white-space:pre-wrap;font-size:12px}"
+                        "a{display:inline-block;margin-top:14px;padding:9px 18px;border-radius:8px;background:#4f6ef7;color:#fff;text-decoration:none}</style>"
+                        f"</head><body><div class='card'><h2>Google Drive 授权未能完成</h2><pre>{html.escape(str(exc))}</pre>"
+                        "<a href='/admin/mail-control/notes/?tab=gdrive'>返回备份设置页</a></div></body></html>"
+                    )
+                    self.send_content(err_html.encode("utf-8"), "text/html; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            elif parsed.path == "/api/notes-admin/remote/backups":
+                self.send_json(mail_notes.admin_remote_list_backups(target=query.get("target", [""])[0]))
             elif parsed.path == "/api/notes-admin/export-all":
                 fd, tmp_name = tempfile.mkstemp(prefix="mailu-notes-all-exp-", suffix=".zip")
                 os.close(fd)
@@ -10313,15 +10362,50 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(notes_storage.test_storage_backend(payload))
             elif parsed.path == "/api/notes-admin/storage/migrate":
                 self.send_json(mail_notes.admin_trigger_migration(payload))
+            elif parsed.path == "/api/notes-admin/gdrive/parse-json":
+                parsed_gd = notes_storage.GoogleDriveClient.parse_credentials_json(payload.get("json_text", ""))
+                if payload.get("auto_save"):
+                    save_gd = {}
+                    for k in ("client_id", "client_secret", "refresh_token"):
+                        if parsed_gd.get(k):
+                            save_gd[k] = parsed_gd[k]
+                    if save_gd:
+                        notes_storage.save_storage_config({"gdrive": save_gd})
+                self.send_json({
+                    "ok": True,
+                    "kind": parsed_gd["kind"],
+                    "client_id": parsed_gd["client_id"],
+                    "has_client_secret": parsed_gd["has_client_secret"],
+                    "has_refresh_token": parsed_gd["has_refresh_token"],
+                    "saved": bool(payload.get("auto_save")),
+                })
             elif parsed.path == "/api/notes-admin/gdrive/auth-url":
-                self.send_json({"ok": True, "url": notes_storage.GoogleDriveClient.build_auth_url(payload.get("client_id", ""))})
+                cur_gd = notes_storage.load_storage_config(mask_secrets=False)["gdrive"]
+                cid = str(payload.get("client_id") or cur_gd.get("client_id") or "").strip()
+                csec = str(payload.get("client_secret") or "")
+                if not csec or csec == "********":
+                    csec = cur_gd.get("client_secret", "")
+                mode = str(payload.get("mode") or "localhost").strip().lower()
+                if mode == "callback":
+                    if not cid or not csec:
+                        raise ValueError("站内自动回调模式需要先填写 Client ID 与 Client Secret")
+                    redir = str(payload.get("redirect_uri") or "").strip()
+                    if not redir or not redir.startswith(("https://", "http://")):
+                        raise ValueError("缺少有效的站内回调地址")
+                    st = notes_storage.GoogleDriveClient.register_oauth_state(cid, csec, redir)
+                    url = notes_storage.GoogleDriveClient.build_auth_url(cid, redirect_uri=redir, state=st)
+                else:
+                    redir = str(payload.get("redirect_uri") or "http://localhost").strip() or "http://localhost"
+                    url = notes_storage.GoogleDriveClient.build_auth_url(cid, redirect_uri=redir)
+                self.send_json({"ok": True, "url": url, "redirect_uri": redir, "mode": mode})
             elif parsed.path == "/api/notes-admin/gdrive/exchange-code":
                 cur_gd = notes_storage.load_storage_config(mask_secrets=False)["gdrive"]
                 cid = str(payload.get("client_id") or cur_gd.get("client_id") or "").strip()
                 csec = str(payload.get("client_secret") or "")
                 if not csec or csec == "********":
                     csec = cur_gd.get("client_secret", "")
-                res = notes_storage.GoogleDriveClient.exchange_code(cid, csec, payload.get("code", ""))
+                redir = str(payload.get("redirect_uri") or "http://localhost").strip() or "http://localhost"
+                res = notes_storage.GoogleDriveClient.exchange_code(cid, csec, payload.get("code", ""), redirect_uri=redir)
                 notes_storage.save_storage_config({"gdrive": {"client_id": cid, "client_secret": csec, "refresh_token": res["refresh_token"]}})
                 self.send_json({"ok": True, "saved": True})
             elif parsed.path == "/api/notes-admin/gdrive/test":
@@ -10330,6 +10414,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(mail_notes.admin_gdrive_backup_now(include_files=payload.get("include_files")))
             elif parsed.path == "/api/notes-admin/gdrive/restore":
                 self.send_json(mail_notes.admin_gdrive_restore(payload.get("file_id", "")))
+            elif parsed.path == "/api/notes-admin/remote/backup":
+                self.send_json(mail_notes.admin_remote_backup_now(target=payload.get("target", ""), include_files=payload.get("include_files")))
+            elif parsed.path == "/api/notes-admin/remote/restore":
+                self.send_json(mail_notes.admin_remote_restore(payload.get("target", ""), payload.get("key", "")))
             elif api_endpoint:
                 api_key = api_key_row
                 forwarded = self.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
@@ -10424,6 +10512,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/notes-admin/gdrive/backups":
                 self.send_json(mail_notes.admin_gdrive_delete_backups(payload.get("file_ids") or []), HTTPStatus.OK)
+                return
+            if parsed.path == "/api/notes-admin/remote/backups":
+                self.send_json(mail_notes.admin_remote_delete_backups(payload.get("target", ""), payload.get("keys") or []), HTTPStatus.OK)
                 return
             if parsed.path == "/api/sent/messages":
                 self.send_json(delete_sent_messages_api(payload), HTTPStatus.OK)

@@ -125,6 +125,7 @@ def _init_schema(db: sqlite3.Connection):
             content TEXT NOT NULL DEFAULT '',
             tags TEXT NOT NULL DEFAULT '',
             pinned INTEGER NOT NULL DEFAULT 0,
+            locked INTEGER NOT NULL DEFAULT 0,
             trashed INTEGER NOT NULL DEFAULT 0,
             trashed_at REAL,
             sort_order INTEGER NOT NULL DEFAULT 0,
@@ -172,6 +173,11 @@ def _init_schema(db: sqlite3.Connection):
     }
     for k, v in defaults.items():
         db.execute("INSERT OR IGNORE INTO notes_settings(key, value) VALUES (?, ?)", (k, v))
+
+    # Safe idempotent schema migration for existing DBs (add cloud-synced locked flag)
+    note_cols = {r[1] for r in db.execute("PRAGMA table_info(notes)").fetchall()}
+    if "locked" not in note_cols:
+        db.execute("ALTER TABLE notes ADD COLUMN locked INTEGER NOT NULL DEFAULT 0")
 
     if _HAS_TRIGRAM is None:
         try:
@@ -387,7 +393,7 @@ def user_bootstrap(owner: str) -> dict:
             (owner,),
         ).fetchall()]
         notes = [dict(r) for r in db.execute(
-            "SELECT id, notebook_id, parent_id, title, doc_type, language, tags, pinned, trashed, trashed_at, "
+            "SELECT id, notebook_id, parent_id, title, doc_type, language, tags, pinned, locked, trashed, trashed_at, "
             "sort_order, LENGTH(content) AS content_len, created_at, updated_at "
             "FROM notes WHERE owner = ? ORDER BY pinned DESC, updated_at DESC",
             (owner,),
@@ -441,7 +447,7 @@ def list_user_notes(owner: str, q: str = "", notebook_id=None, doc_type: str = "
     where = " WHERE " + " AND ".join(clauses)
     with notes_db() as db:
         rows = [dict(r) for r in db.execute(
-            f"SELECT id, notebook_id, parent_id, title, doc_type, language, tags, pinned, trashed, trashed_at, "
+            f"SELECT id, notebook_id, parent_id, title, doc_type, language, tags, pinned, locked, trashed, trashed_at, "
             f"SUBSTR(content, 1, 160) AS snippet, LENGTH(content) AS content_len, created_at, updated_at "
             f"FROM notes{where} ORDER BY pinned DESC, updated_at DESC LIMIT 500",
             params,
@@ -541,9 +547,9 @@ def create_note(owner: str, payload: dict) -> dict:
             parent_id = None
         with db:
             cur = db.execute(
-                "INSERT INTO notes(owner, notebook_id, parent_id, title, doc_type, language, content, tags, pinned, trashed, sort_order, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
-                (owner, nb_id, parent_id, title, doc_type, language, content, tags, 1 if payload.get("pinned") else 0, ts, ts),
+                "INSERT INTO notes(owner, notebook_id, parent_id, title, doc_type, language, content, tags, pinned, locked, trashed, sort_order, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+                (owner, nb_id, parent_id, title, doc_type, language, content, tags, 1 if payload.get("pinned") else 0, 1 if payload.get("locked") else 0, ts, ts),
             )
             row = dict(db.execute("SELECT * FROM notes WHERE id = ?", (cur.lastrowid,)).fetchone())
     return {"ok": True, "note": row}
@@ -640,6 +646,12 @@ def update_note(owner: str, note_id: int, payload: dict) -> dict:
         tags_raw = payload.get("tags", existing["tags"])
         tags = ",".join(dict.fromkeys(t.strip()[:24] for t in str(tags_raw or "").replace("，", ",").split(",") if t.strip()))
         pinned = int(bool(payload.get("pinned", existing["pinned"])))
+        cur_locked = int(bool(existing["locked"])) if "locked" in existing.keys() else 0
+        locked = int(bool(payload["locked"])) if "locked" in payload else cur_locked
+        # Enforce cloud lock: if already locked and caller did not unlock, block content/title overwrite
+        if cur_locked and locked:
+            if ("content" in payload and content != existing["content"]) or ("title" in payload and title != existing["title"]):
+                raise ValueError("文档处于云端锁定状态，请先解锁后再编辑内容")
         nb_id = existing["notebook_id"]
         parent_id = existing["parent_id"]
         if "notebook_id" in payload and payload["notebook_id"] not in (None, ""):
@@ -685,8 +697,8 @@ def update_note(owner: str, note_id: int, payload: dict) -> dict:
                     )
             db.execute(
                 "UPDATE notes SET notebook_id = ?, parent_id = ?, title = ?, doc_type = ?, language = ?, "
-                "content = ?, tags = ?, pinned = ?, updated_at = ? WHERE id = ? AND owner = ?",
-                (nb_id, parent_id, title, doc_type, language, content, tags, pinned, ts, int(note_id), owner),
+                "content = ?, tags = ?, pinned = ?, locked = ?, updated_at = ? WHERE id = ? AND owner = ?",
+                (nb_id, parent_id, title, doc_type, language, content, tags, pinned, locked, ts, int(note_id), owner),
             )
             row = dict(db.execute("SELECT * FROM notes WHERE id = ?", (int(note_id),)).fetchone())
     return {"ok": True, "note": row}
@@ -1036,13 +1048,13 @@ def import_portable_zip(zip_path: Path, force_owner: str = "") -> dict:
                         continue
                     new_nb = nb_id_map.get(n.get("notebook_id")) or _ensure_default_notebook(owner, db)
                     cur = db.execute(
-                        "INSERT INTO notes(owner, notebook_id, parent_id, title, doc_type, language, content, tags, pinned, trashed, trashed_at, sort_order, created_at, updated_at) "
-                        "VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO notes(owner, notebook_id, parent_id, title, doc_type, language, content, tags, pinned, locked, trashed, trashed_at, sort_order, created_at, updated_at) "
+                        "VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             owner, new_nb, str(n.get("title") or "未命名文档")[:200],
                             n.get("doc_type") if n.get("doc_type") in {"markdown", "code", "html"} else "markdown",
                             str(n.get("language") or "plaintext")[:32], str(n.get("content") or ""),
-                            str(n.get("tags") or ""), int(bool(n.get("pinned"))), int(bool(n.get("trashed"))),
+                            str(n.get("tags") or ""), int(bool(n.get("pinned"))), int(bool(n.get("locked"))), int(bool(n.get("trashed"))),
                             n.get("trashed_at"), int(n.get("sort_order") or 0),
                             float(n.get("created_at") or _now()), float(n.get("updated_at") or _now()),
                         ),
@@ -1425,6 +1437,118 @@ def admin_gdrive_delete_backups(file_ids: list) -> dict:
     return {"ok": True, "deleted": deleted}
 
 
+def _get_remote_client(target: str = ""):
+    scfg = ns.load_storage_config(mask_secrets=False)
+    t = str(target or "").strip().lower()
+    if not t:
+        t = scfg.get("remote_backup", {}).get("target") or (scfg.get("backend") if scfg.get("backend") in {"s3", "webdav"} else "s3")
+    if t == "s3":
+        return "s3", ns.S3Client(scfg["s3"]), scfg
+    if t == "webdav":
+        return "webdav", ns.WebDAVClient(scfg["webdav"]), scfg
+    raise ValueError("远端快照目标仅支持 s3 或 webdav")
+
+
+def admin_remote_backup_now(target: str = "", include_files: bool = None) -> dict:
+    if not _BACKUP_LOCK.acquire(blocking=False):
+        raise ValueError("当前已有备份任务正在运行，请稍候")
+    t0 = time.monotonic()
+    tmp_path = None
+    t_used = target or ""
+    try:
+        t_used, cli, scfg = _get_remote_client(target)
+        rb = scfg.get("remote_backup") or {}
+        inc = bool(rb.get("include_files", True)) if include_files is None else bool(include_files)
+        fd, tmp_name = tempfile.mkstemp(prefix="mailu-notes-remote-", suffix=".zip")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        stats = build_portable_zip(tmp_path, owner="", include_files=inc)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+        fname = f"mailu-notes-backup-{stamp}.zip"
+        key = f"_backups/{fname}"
+        cli.put_object(key, tmp_path.read_bytes(), content_type="application/zip")
+        # Prune old snapshots beyond keep_count
+        keep = max(1, int(rb.get("keep_count", 10) or 10))
+        try:
+            existing = [
+                it for it in cli.list_objects("_backups")
+                if str(it.get("name", "")).startswith("mailu-notes-backup-") and str(it.get("name", "")).endswith(".zip")
+            ]
+            for old in existing[keep:]:
+                try:
+                    cli.delete_object(old["key"])
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        ns.update_remote_backup_status(t_used, "ok", error="", key=key)
+        return {
+            "ok": True,
+            "target": t_used,
+            "key": key,
+            "name": fname,
+            "stats": stats,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+        }
+    except Exception as exc:
+        ns.update_remote_backup_status(t_used, "error", error=str(exc))
+        raise
+    finally:
+        if tmp_path and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        _BACKUP_LOCK.release()
+
+
+def admin_remote_list_backups(target: str = "") -> dict:
+    t_used, cli, _ = _get_remote_client(target)
+    items = [
+        it for it in cli.list_objects("_backups")
+        if str(it.get("name", "")).endswith(".zip")
+    ]
+    return {"ok": True, "target": t_used, "backups": items}
+
+
+def admin_remote_restore(target: str, key: str) -> dict:
+    k = str(key or "").strip().lstrip("/")
+    if not k or ".." in k or not k.endswith(".zip"):
+        raise ValueError("远端备份路径无效")
+    t_used, cli, _ = _get_remote_client(target)
+    raw = cli.get_object(k)
+    fd, tmp_name = tempfile.mkstemp(prefix="mailu-notes-rrestore-", suffix=".zip")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_bytes(raw)
+        res = import_portable_zip(tmp_path, force_owner="")
+        res["target"] = t_used
+        res["key"] = k
+        return res
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def admin_remote_delete_backups(target: str, keys: list) -> dict:
+    if isinstance(keys, str):
+        keys = [keys]
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 50:
+        raise ValueError("请选择 1 到 50 个远端备份文件")
+    t_used, cli, _ = _get_remote_client(target)
+    deleted = 0
+    for k in keys:
+        kk = str(k or "").strip().lstrip("/")
+        if not kk or ".." in kk:
+            continue
+        cli.delete_object(kk)
+        deleted += 1
+    return {"ok": True, "target": t_used, "deleted": deleted}
+
+
 def start_backup_scheduler():
     global _SCHEDULER_STARTED
     if _SCHEDULER_STARTED:
@@ -1435,20 +1559,31 @@ def start_backup_scheduler():
     def _loop():
         while not _STOP_EVENT.wait(300):
             try:
-                gd = ns.load_storage_config(mask_secrets=False).get("gdrive", {})
-                if not gd.get("enabled") or not gd.get("refresh_token"):
-                    continue
-                sec = intervals.get(str(gd.get("schedule") or "off"))
-                if not sec:
-                    continue
-                last_at = float(gd.get("last_backup_at") or 0)
-                if time.time() - last_at >= sec:
-                    logging.info("Running scheduled Google Drive backup for Mailu Notes...")
-                    admin_gdrive_backup_now()
+                scfg = ns.load_storage_config(mask_secrets=False)
+                # 1. Google Drive scheduled backup
+                gd = scfg.get("gdrive", {})
+                if gd.get("enabled") and gd.get("refresh_token"):
+                    sec = intervals.get(str(gd.get("schedule") or "off"))
+                    if sec and (time.time() - float(gd.get("last_backup_at") or 0) >= sec):
+                        logging.info("Running scheduled Google Drive backup for Mailu Notes...")
+                        try:
+                            admin_gdrive_backup_now()
+                        except Exception:
+                            logging.exception("Scheduled Google Drive backup failed")
+                # 2. Remote S3 / WebDAV full snapshot scheduled backup
+                rb = scfg.get("remote_backup", {})
+                if rb.get("enabled") and rb.get("target") in {"s3", "webdav"}:
+                    sec_r = intervals.get(str(rb.get("schedule") or "off"))
+                    if sec_r and (time.time() - float(rb.get("last_backup_at") or 0) >= sec_r):
+                        logging.info("Running scheduled remote (%s) snapshot backup for Mailu Notes...", rb.get("target"))
+                        try:
+                            admin_remote_backup_now(target=rb.get("target"))
+                        except Exception:
+                            logging.exception("Scheduled remote snapshot backup failed")
             except Exception:
-                logging.exception("Scheduled Google Drive backup failed")
+                logging.exception("Backup scheduler loop error")
 
-    threading.Thread(target=_loop, daemon=True, name="mail-notes-gdrive-scheduler").start()
+    threading.Thread(target=_loop, daemon=True, name="mail-notes-backup-scheduler").start()
 
 
 def notes_storage_summary_for_panel() -> dict:
