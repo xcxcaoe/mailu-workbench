@@ -222,16 +222,21 @@ html[data-theme="dark"] .md-inline-code{color:#f472b6}
 .wikilink:hover{background:var(--purple);color:#fff}
 
 /* =========================================================================
-   SIYUAN-STYLE INDEPENDENT HTML BLOCK (Matches Screenshot #1 & #2!)
-   Clean borderless rendered card; floating pill ✎ / Copy / ⋮ on top-right!
+   SIYUAN-STYLE INDEPENDENT HTML BLOCK (Bounded Card + Anti-100vh Loop!)
    ========================================================================= */
-.blk-html{margin:10px 0;padding:4px;border:1px dashed transparent;border-radius:12px;transition:border-color .15s,background .15s}
-.blk-html:hover{border-color:rgba(79,110,247,.32);background:rgba(79,110,247,.02)}
+.blk-html{
+  margin:12px 0;padding:0;
+  border:1px solid var(--line);border-radius:12px;
+  background:var(--bg-list);overflow:hidden;
+  box-shadow:0 2px 10px rgba(15,23,42,.04);
+  transition:border-color .15s,box-shadow .15s;
+}
+.blk-html:hover{border-color:rgba(79,110,247,.42);box-shadow:0 4px 16px rgba(79,110,247,.08)}
 .blk-float-bar{
   position:absolute;top:10px;right:10px;z-index:12;
   display:inline-flex;align-items:center;gap:2px;
   padding:3px 4px;border-radius:8px;
-  background:rgba(30,41,59,.82);color:#fff;backdrop-filter:blur(6px);
+  background:rgba(30,41,59,.84);color:#fff;backdrop-filter:blur(6px);
   box-shadow:0 4px 14px rgba(0,0,0,.22);
   opacity:0;pointer-events:none;transition:opacity .14s ease;
 }
@@ -241,23 +246,48 @@ html[data-theme="dark"] .md-inline-code{color:#f472b6}
 .bfb-btn:hover{background:rgba(255,255,255,.16)}
 .bfb-sep{width:1px;height:14px;background:rgba(255,255,255,.22);margin:0 1px}
 
-.html-blk-frame{width:100%;min-height:72px;height:180px;border:0;border-radius:10px;display:block;background:transparent;transition:height .15s ease}
-.html-blk-empty{padding:26px 16px;border:1.5px dashed var(--line);border-radius:10px;background:var(--bg-list);text-align:center;color:var(--muted);font-size:13px;cursor:pointer}
-.html-blk-empty:hover{border-color:var(--accent);color:var(--accent-text);background:var(--accent-soft)}
+.html-blk-frame{width:100%;min-height:72px;height:220px;border:0;display:block;background:transparent;transition:height .15s ease}
+.html-blk-empty{padding:26px 16px;text-align:center;color:var(--muted);font-size:13px;cursor:pointer}
+.html-blk-empty:hover{color:var(--accent-text);background:var(--accent-soft)}
 
 /* =========================================================================
-   SIYUAN-STYLE INDEPENDENT CODE BLOCK
+   SIYUAN-STYLE PRO CODE BLOCK (Line Numbers + Collapse + Inline Edit + Wrap)
    ========================================================================= */
-.blk-code{margin:10px 0;border:1px solid var(--line);border-radius:10px;background:var(--code-bg);overflow:hidden}
-.blk-code-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-bottom:1px solid var(--line-soft);background:var(--bg-list);font-size:12px}
+.blk-code{margin:12px 0;border:1px solid var(--line);border-radius:10px;background:var(--code-bg);overflow:hidden}
+.blk-code-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line-soft);background:var(--bg-list);font-size:12px;flex-wrap:wrap}
+.blk-code-left{display:flex;align-items:center;gap:6px}
 .blk-code-lang{border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink-2);height:24px;padding:0 7px;font-size:11.5px;outline:none;cursor:pointer}
-.blk-code-acts{display:flex;align-items:center;gap:3px}
-.blk-code-btn{height:24px;padding:0 8px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:3px;white-space:nowrap}
+.blk-code-meta{font-size:11px;color:var(--muted);white-space:nowrap}
+.blk-code-acts{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
+.blk-code-btn{height:24px;padding:0 7px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:3px;white-space:nowrap}
 .blk-code-btn:hover{background:var(--bg-hover);color:var(--ink);border-color:var(--line)}
-.blk-code-pre{margin:0;padding:13px 15px;overflow-x:auto;font:13px/1.64 ui-monospace,"JetBrains Mono",Consolas,monospace;cursor:pointer;white-space:pre-wrap;word-break:break-word}
-.blk-code-pre.nowrap{white-space:pre;word-break:normal}
+.blk-code-btn.active{background:var(--accent-soft);color:var(--accent-text);border-color:rgba(79,110,247,.25)}
+.blk-code-body{display:flex;min-width:0;overflow-x:auto}
+.blk-code-body.collapsed{display:none}
+.blk-code-lns{width:40px;padding:12px 8px 12px 0;text-align:right;font:12.5px/1.64 ui-monospace,"JetBrains Mono",Consolas,monospace;color:var(--muted);opacity:.68;background:var(--bg-list);border-right:1px solid var(--line-soft);user-select:none;white-space:pre;flex:none}
+.blk-code-pre{flex:1;min-width:0;margin:0;padding:12px 14px;overflow-x:auto;font:13px/1.64 ui-monospace,"JetBrains Mono",Consolas,monospace;cursor:text;white-space:pre;word-break:normal}
+.blk-code-pre.wrap-on{white-space:pre-wrap;word-break:break-word;overflow-x:hidden}
+.blk-code-inline-ta{flex:1;width:100%;min-height:90px;border:0;outline:none;resize:none;padding:12px 14px;background:var(--bg);color:var(--ink);font:13px/1.64 ui-monospace,"JetBrains Mono",Consolas,monospace;tab-size:2;white-space:pre;overflow-x:auto;display:block}
+.blk-code-inline-ta.wrap-on{white-space:pre-wrap;overflow-wrap:anywhere;overflow-x:hidden}
 .tok-kw{color:#4f46e5;font-weight:600}.tok-str{color:#059669}.tok-num{color:#d97706}.tok-com{color:#94a3b8;font-style:italic}.tok-tag{color:#e11d48}
 html[data-theme="dark"] .tok-kw{color:#93b4ff}html[data-theme="dark"] .tok-str{color:#34d399}html[data-theme="dark"] .tok-num{color:#fbbf24}html[data-theme="dark"] .tok-tag{color:#fb7185}
+
+/* SiYuan Read-Only Document Lock Mode */
+.lock-banner{padding:6px 14px;background:var(--warn-soft);border-bottom:1px solid rgba(217,119,6,.25);color:var(--warn);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex:none}
+.editor-view.doc-locked .blk-gutter,
+.editor-view.doc-locked #add-block-bar,
+.editor-view.doc-locked #btn-insert-slash,
+.editor-view.doc-locked #btn-raw-toggle,
+.editor-view.doc-locked #btn-attach,
+.editor-view.doc-locked [data-be-open],
+.editor-view.doc-locked [data-blk-menu],
+.editor-view.doc-locked [data-code-fmt],
+.editor-view.doc-locked [data-del-att],
+.editor-view.doc-locked [data-ins-file]{display:none!important}
+.editor-view.doc-locked .blk-render{cursor:default}
+.editor-view.doc-locked .blk-code-pre{cursor:default}
+.editor-view.doc-locked .blk-code-lang,.editor-view.doc-locked .callout-kind-sel{pointer-events:none;opacity:.85}
+#btn-lock.locked{background:var(--warn-soft);color:var(--warn);border-color:rgba(217,119,6,.32)}
 
 /* Bottom Quick-Insert Bar (Always easy to add another independent block!) */
 .add-block-bar{margin-top:18px;padding:10px 12px;border:1px dashed var(--line);border-radius:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;background:var(--bg-list);opacity:.78;transition:opacity .15s,border-color .15s}
@@ -557,15 +587,21 @@ html[data-theme="dark"] .tok-kw{color:#93b4ff}html[data-theme="dark"] .tok-str{c
         </div>
         <div class="topbar-right">
           <span id="save-badge" class="save-badge">就绪</span>
+          <button id="btn-lock" class="icon-btn" title="锁定 / 解锁当前文档（防误改 Ctrl+L）">🔓</button>
           <button id="btn-outline" class="icon-btn" title="大纲与反向链接">📑</button>
           <button id="btn-pin" class="icon-btn" title="置顶/取消置顶">★</button>
           <button id="btn-attach" class="icon-btn" title="上传附件或图片">📎</button>
           <input id="note-file-input" type="file" multiple hidden>
-          <button id="btn-revisions" class="icon-btn" title="历史版本快照">🕘</button>
+          <button id="btn-revisions" class="icon-btn desktop-only" title="历史版本快照">🕘</button>
           <button id="btn-copy-doc" class="icon-btn desktop-only" title="复制整篇 Markdown">📋</button>
           <button id="btn-download-doc" class="icon-btn desktop-only" title="导出当前文档">⬇</button>
           <button id="btn-trash-doc" class="icon-btn" title="移入回收站 / 删除" style="color:var(--danger)">🗑</button>
         </div>
+      </div>
+
+      <div id="lock-banner" class="lock-banner hidden">
+        <span>🔒 文档已锁定（只读防误改模式 · 仍支持复制代码/HTML 与查看大纲）</span>
+        <button id="btn-unlock-banner" class="btn-soft" style="height:24px;padding:0 9px;font-size:11.5px">🔓 解锁编辑</button>
       </div>
 
       <div class="editor-body-wrap">
@@ -760,7 +796,7 @@ let state={
   access:null,notebooks:[],notes:[],files:[],tags:[],
   view:'all',activeNotebook:null,activeTag:'',
   currentId:null,currentNote:null,currentFiles:[],backlinks:[],
-  blocks:[],editingBlockId:null,rawMode:false,focusMode:false,
+  blocks:[],editingBlockId:null,rawMode:false,focusMode:false,locked:false,
   openTabs:[],batchMode:false,selectedNotes:new Set(),selectedFiles:new Set(),
   collapsedIds:new Set(),saveTimer:null,dirty:false,
   // Float menu (slash / wikilink / block-actions)
@@ -932,34 +968,56 @@ function minifyCodeContent(src,type,lang){
 }
 
 // =========================================================================
-// Safe Auto-Height HTML Block Sandbox Renderer
+// Safe Bounded Auto-Height HTML Block Sandbox Renderer (Zero 100vh Loop!)
 // =========================================================================
-function buildHtmlSrcdoc(rawHtml,blockId,allowJs=false){
+const HTML_MAX_COLLAPSED_H=640;
+function buildHtmlSrcdoc(rawHtml,blockId,allowJs=false,isInlineBlock=true){
   let body=String(rawHtml||'');
   if(!allowJs){
     body=body.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'').replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,'');
   }
+  if(isInlineBlock){
+    // Neutralize 100vh / 100dvh / 100svh full-viewport heights inside inline blocks to prevent ResizeObserver feedback loop!
+    body=body.replace(/(min-height|height)\s*:\s*100[ds]?vh\b/gi,'$1: auto');
+  }
   const hasDoc=/<!doctype|<html\b/i.test(body);
-  const autoHeightScript=`<script>(function(){var id=${JSON.stringify(blockId)};function post(){try{var d=document,h=Math.max(d.body?d.body.scrollHeight:0,d.documentElement?d.documentElement.scrollHeight:0);if(h>0)parent.postMessage({type:'mc-html-h',id:id,h:h},'*')}catch(e){}}window.addEventListener('load',post);if(window.ResizeObserver&&document.body){new ResizeObserver(post).observe(document.body)}setTimeout(post,30);setTimeout(post,220);setTimeout(post,650);})();<\/script>`;
+  const inlineGuardCss=isInlineBlock
+    ?'<style id="__mc_guard">html,body{height:auto!important;min-height:0!important;max-height:none!important;margin:0!important;box-sizing:border-box!important;overflow-x:hidden!important}body{padding:16px 14px!important}</style>'
+    :'<style id="__mc_guard">html,body{margin:0;box-sizing:border-box;overflow-x:hidden}</style>';
+  // Accurate child-bounds measurement with finite convergence cap (never loops infinitely!)
+  const autoHeightScript=isInlineBlock
+    ?`<script>(function(){var id=${JSON.stringify(blockId)},last=0,runs=0;function measure(){try{var b=document.body;if(!b)return 0;var maxB=0,els=b.children;for(var i=0;i<els.length;i++){var el=els[i],t=el.tagName;if(t==='SCRIPT'||t==='STYLE'||t==='LINK')continue;var r=el.getBoundingClientRect();if(r.height>0){var bt=r.bottom+(parseFloat(getComputedStyle(el).marginBottom)||0);if(bt>maxB)maxB=bt;}}var padB=parseFloat(getComputedStyle(b).paddingBottom)||16;var h=maxB>0?Math.ceil(maxB+padB):Math.ceil(b.getBoundingClientRect().height);return Math.max(68,Math.min(2400,h));}catch(e){return 0;}}function post(){if(runs>=6)return;var h=measure();if(h>0&&Math.abs(h-last)>=6){last=h;runs++;parent.postMessage({type:'mc-html-h',id:id,h:h},'*');}}window.addEventListener('load',post);setTimeout(post,40);setTimeout(post,220);setTimeout(post,700);})();<\/script>`
+    :'';
   if(hasDoc){
-    const padStyle='<style>html,body{margin:0;overflow-x:hidden}body{padding:10px}</style>';
     let out=body;
-    if(/<\/head>/i.test(out))out=out.replace(/<\/head>/i,padStyle+'</head>');
-    else out=padStyle+out;
-    if(/<\/body>/i.test(out))out=out.replace(/<\/body>/i,autoHeightScript+'</body>');
-    else out+=autoHeightScript;
+    if(/<\/head>/i.test(out))out=out.replace(/<\/head>/i,inlineGuardCss+'</head>');
+    else out=inlineGuardCss+out;
+    if(autoHeightScript){
+      if(/<\/body>/i.test(out))out=out.replace(/<\/body>/i,autoHeightScript+'</body>');
+      else out+=autoHeightScript;
+    }
     return out;
   }
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;background:transparent;overflow-x:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}body{padding:8px 4px}</style></head><body>${body}${autoHeightScript}</body></html>`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;background:transparent;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}</style>${inlineGuardCss}</head><body>${body}${autoHeightScript}</body></html>`;
 }
 
 window.addEventListener('message',e=>{
   const d=e.data;
   if(!d||d.type!=='mc-html-h'||!d.id)return;
-  const f=document.querySelector(`iframe.html-blk-frame[data-bid="${CSS.escape(String(d.id))}"]`);
-  if(f){
-    const h=Math.max(68,Math.min(2600,Number(d.h)+16));
-    f.style.height=h+'px';
+  const bid=String(d.id);
+  const f=document.querySelector(`iframe.html-blk-frame[data-bid="${CSS.escape(bid)}"]`);
+  if(!f)return;
+  const b=state.blocks.find(x=>x.id===bid);
+  const naturalH=Math.max(72,Math.min(2400,Number(d.h)+4));
+  f.dataset.fullH=String(naturalH);
+  const expanded=!!(b&&b.expanded);
+  const appliedH=expanded?naturalH:Math.min(HTML_MAX_COLLAPSED_H,naturalH);
+  f.style.height=appliedH+'px';
+  const expBtn=document.querySelector(`[data-html-expand="${CSS.escape(bid)}"]`);
+  if(expBtn){
+    const needToggle=naturalH>HTML_MAX_COLLAPSED_H+20;
+    expBtn.classList.toggle('hidden',!needToggle);
+    expBtn.textContent=expanded?'⇕ 收起':'⇕ 展开';
   }
 });
 
@@ -1144,7 +1202,7 @@ function renderBlocks(focusBid=null,caretAtEnd=false){
     if(b.type==='html'){
       const fbar=document.createElement('div');
       fbar.className='blk-float-bar';
-      fbar.innerHTML=`<button class="bfb-btn" data-be-open="${b.id}" title="编辑此 HTML 块">✎ 编辑</button><span class="bfb-sep"></span><button class="bfb-btn" data-blk-copy="${b.id}" title="复制此 HTML 源码">📋</button><button class="bfb-btn" data-blk-menu="${b.id}" title="更多操作（上移/下移/删除）">⋮</button>`;
+      fbar.innerHTML=`<button class="bfb-btn" data-be-open="${b.id}" title="编辑此 HTML 块">✎ 编辑</button><button class="bfb-btn hidden" data-html-expand="${b.id}" title="展开或收起完整高度">${b.expanded?'⇕ 收起':'⇕ 展开'}</button><span class="bfb-sep"></span><button class="bfb-btn" data-blk-copy="${b.id}" title="复制此 HTML 源码">📋</button><button class="bfb-btn" data-blk-menu="${b.id}" title="更多操作（上移/下移/删除）">⋮</button>`;
       wrap.appendChild(fbar);
       if((b.text||'').trim()){
         const iframe=document.createElement('iframe');
@@ -1153,7 +1211,7 @@ function renderBlocks(focusBid=null,caretAtEnd=false){
         iframe.setAttribute('sandbox','allow-scripts');
         iframe.setAttribute('referrerpolicy','no-referrer');
         iframe.title='独立 HTML 块预览';
-        iframe.srcdoc=buildHtmlSrcdoc(b.text,b.id,!!b.allowJs);
+        iframe.srcdoc=buildHtmlSrcdoc(b.text,b.id,!!b.allowJs,true);
         wrap.appendChild(iframe);
       }else{
         const empty=document.createElement('div');
@@ -1165,21 +1223,74 @@ function renderBlocks(focusBid=null,caretAtEnd=false){
     }else if(b.type==='code'){
       const langs=['javascript','typescript','python','html','css','bash','sql','json','yaml','nginx','go','rust','php','c','dockerfile','diff','plaintext'];
       const curLang=langs.includes(b.language)?b.language:'plaintext';
+      const lineCnt=(b.text||'').split('\n').length;
+      const isEditingCode=!state.locked&&state.editingBlockId===b.id;
+      const isWrap=b.wrap!==false;
       const head=document.createElement('div');
       head.className='blk-code-head';
-      head.innerHTML=`<select class="blk-code-lang" data-code-lang="${b.id}">${langs.map(lg=>`<option value="${lg}" ${lg===curLang?'selected':''}>${lg}</option>`).join('')}</select>
+      head.innerHTML=`<div class="blk-code-left">
+          <button class="blk-code-btn" data-code-fold="${b.id}" title="${b.folded?'展开代码块':'折叠代码块'}">${b.folded?'▸ 展开':'▾'}</button>
+          <select class="blk-code-lang" data-code-lang="${b.id}">${langs.map(lg=>`<option value="${lg}" ${lg===curLang?'selected':''}>${lg}</option>`).join('')}</select>
+          <span class="blk-code-meta">${lineCnt} 行${b.folded?' · 已折叠':''}</span>
+        </div>
         <div class="blk-code-acts">
-          <button class="blk-code-btn" data-be-open="${b.id}" title="打开专属代码编辑器">✎ 编辑</button>
+          <button class="blk-code-btn ${isWrap?'active':''}" data-code-wrap="${b.id}" title="切换自动换行与行号模式">↩ 换行</button>
           <button class="blk-code-btn" data-code-fmt="${b.id}" title="一键美化本段代码">✨ 美化</button>
           <button class="blk-code-btn" data-blk-copy="${b.id}" title="复制本段代码">📋 复制</button>
+          <button class="blk-code-btn" data-be-open="${b.id}" title="放大到弹窗编辑（含查找替换）">⤢ 弹窗</button>
           <button class="blk-code-btn" data-blk-menu="${b.id}" title="更多块操作">⋮</button>
         </div>`;
-      const pre=document.createElement('pre');
-      pre.className='blk-code-pre';
-      pre.dataset.beOpen=b.id;
-      pre.title='点击打开此代码块编辑器';
-      pre.innerHTML=`<code>${(b.text||'').trim()?highlightCode(b.text,curLang):'<span style="color:var(--muted)">// 点击此处编辑代码片段…</span>'}</code>`;
-      wrap.append(head,pre);
+      const body=document.createElement('div');
+      body.className='blk-code-body'+(b.folded?' collapsed':'');
+      if(isEditingCode){
+        const ta=document.createElement('textarea');
+        ta.className='blk-code-inline-ta'+(isWrap?' wrap-on':'');
+        ta.dataset.bid=b.id;
+        ta.value=b.text||'';
+        ta.spellcheck=false;
+        ta.placeholder='在此直接编写代码（Tab 缩进 · Ctrl+/ 注释 · Esc 完成预览）…';
+        setTimeout(()=>{ta.style.height='auto';ta.style.height=Math.max(96,ta.scrollHeight+8)+'px'},0);
+        ta.addEventListener('input',()=>{
+          b.text=ta.value;
+          ta.style.height='auto';ta.style.height=Math.max(96,ta.scrollHeight+8)+'px';
+          const meta=head.querySelector('.blk-code-meta');
+          if(meta)meta.textContent=`${(b.text||'').split('\n').length} 行`;
+          scheduleSave();
+        });
+        ta.addEventListener('keydown',e=>{
+          if(e.key==='Escape'){e.preventDefault();state.editingBlockId=null;renderBlocks();return}
+          if(e.key==='Tab'){
+            e.preventDefault();const s=ta.selectionStart,en=ta.selectionEnd;
+            if(e.shiftKey&&s>=2&&ta.value.slice(s-2,s)==='  '){ta.value=ta.value.slice(0,s-2)+ta.value.slice(en);ta.selectionStart=ta.selectionEnd=s-2}
+            else{ta.value=ta.value.slice(0,s)+'  '+ta.value.slice(en);ta.selectionStart=ta.selectionEnd=s+2}
+            b.text=ta.value;scheduleSave();return;
+          }
+          if((e.ctrlKey||e.metaKey)&&e.key==='/'){
+            e.preventDefault();const s=ta.selectionStart,ls=ta.value.lastIndexOf('\n',s-1)+1;
+            const pfx=(curLang==='python'||curLang==='bash'||curLang==='yaml'||curLang==='nginx'||curLang==='dockerfile')?'# ':'// ';
+            if(ta.value.slice(ls,ls+pfx.length)===pfx){ta.value=ta.value.slice(0,ls)+ta.value.slice(ls+pfx.length);ta.selectionStart=ta.selectionEnd=Math.max(ls,s-pfx.length)}
+            else{ta.value=ta.value.slice(0,ls)+pfx+ta.value.slice(ls);ta.selectionStart=ta.selectionEnd=s+pfx.length}
+            b.text=ta.value;scheduleSave();
+          }
+        });
+        ta.addEventListener('blur',()=>{setTimeout(()=>{if(state.editingBlockId===b.id){state.editingBlockId=null;renderBlocks()}},120)});
+        body.appendChild(ta);
+      }else{
+        if(!isWrap&&!isMobile()&&lineCnt<=1000){
+          const lns=document.createElement('div');
+          lns.className='blk-code-lns';
+          let buf='';for(let k=1;k<=lineCnt;k++)buf+=k+'\n';
+          lns.textContent=buf;
+          body.appendChild(lns);
+        }
+        const pre=document.createElement('pre');
+        pre.className='blk-code-pre'+(isWrap?' wrap-on':'');
+        pre.dataset.codeInline=b.id;
+        pre.title=state.locked?'文档已锁定（点击右上角复制）':'点击此处直接原地编辑代码';
+        pre.innerHTML=`<code>${(b.text||'').trim()?highlightCode(b.text,curLang):'<span style="color:var(--muted)">// 点击此处直接编写代码…</span>'}</code>`;
+        body.appendChild(pre);
+      }
+      wrap.append(head,body);
     }else if(b.type==='divider'){
       wrap.innerHTML+=`<div class="blk-divider" data-blk-menu="${b.id}" title="点击管理分割线"><hr></div>`;
     }else if(b.type==='image'){
@@ -1196,8 +1307,8 @@ function renderBlocks(focusBid=null,caretAtEnd=false){
       const row=document.createElement('div');
       row.className='blk-todo-row'+(b.checked?' done':'');
       const chk=document.createElement('input');
-      chk.type='checkbox';chk.checked=!!b.checked;
-      chk.onchange=()=>{b.checked=chk.checked;row.classList.toggle('done',b.checked);scheduleSave()};
+      chk.type='checkbox';chk.checked=!!b.checked;chk.disabled=!!state.locked;
+      chk.onchange=()=>{if(state.locked)return;b.checked=chk.checked;row.classList.toggle('done',b.checked);scheduleSave()};
       const inner=document.createElement('div');inner.style.flex='1';inner.style.minWidth='0';
       inner.appendChild(buildEditableTextNode(b,'待办事项…',focusBid===b.id));
       row.append(chk,inner);
@@ -1224,9 +1335,9 @@ function renderBlocks(focusBid=null,caretAtEnd=false){
   });
 
   if(focusBid){
-    const ta=root.querySelector(`textarea.blk-ta[data-bid="${CSS.escape(focusBid)}"]`);
+    const ta=root.querySelector(`textarea[data-bid="${CSS.escape(focusBid)}"]`);
     if(ta){
-      autoSizeTa(ta);
+      if(ta.classList.contains('blk-ta'))autoSizeTa(ta);
       ta.focus();
       const pos=caretAtEnd?ta.value.length:0;
       ta.setSelectionRange(pos,pos);
@@ -1422,7 +1533,7 @@ function updateBePreview(){
   if(state.beType!=='html'||state.beView==='code')return;
   const f=$('#be-prev-frame');
   f.className='be-prev-frame'+(state.beVp==='mobile'?' vp-mobile':'');
-  f.srcdoc=buildHtmlSrcdoc($('#be-ta').value,'be-prev',$('#be-allow-js').checked);
+  f.srcdoc=buildHtmlSrcdoc($('#be-ta').value,'be-prev',$('#be-allow-js').checked,false);
 }
 
 function setBeView(v){
@@ -1819,6 +1930,29 @@ function setRawMode(on){
   updateOutlineAndStats();
 }
 
+function getLockMap(){try{return JSON.parse(localStorage.getItem('mc-notes-locks')||'{}')}catch(_){return {}}}
+function setDocLocked(locked,persist=true){
+  state.locked=!!locked;
+  if(state.locked){
+    state.editingBlockId=null;
+    if(state.rawMode)setRawMode(false);
+    closeFloatMenu();
+  }
+  $('#editor-view').classList.toggle('doc-locked',state.locked);
+  $('#lock-banner').classList.toggle('hidden',!state.locked);
+  const btn=$('#btn-lock');
+  if(btn){btn.textContent=state.locked?'🔒':'🔓';btn.classList.toggle('locked',state.locked);btn.title=state.locked?'已锁定（点击解锁编辑 Ctrl+L）':'锁定当前文档（防误改 Ctrl+L）'}
+  $('#doc-title').readOnly=state.locked;
+  $('#doc-tags').readOnly=state.locked;
+  $('#doc-notebook').disabled=state.locked;
+  if(persist&&state.currentId){
+    const m=getLockMap();
+    if(state.locked)m[String(state.currentId)]=1;else delete m[String(state.currentId)];
+    try{localStorage.setItem('mc-notes-locks',JSON.stringify(m))}catch(_){}
+  }
+  renderBlocks();
+}
+
 async function openNote(id,autoSwitchMobile=true){
   if(state.dirty&&state.currentId&&state.currentId!==id)await saveCurrentNote();
   try{
@@ -1838,13 +1972,15 @@ async function openNote(id,autoSwitchMobile=true){
     $('#save-badge').textContent=j.note.trashed?'回收站':'已同步';
     $('#save-badge').className='save-badge ok';
     state.blocks=parseDocToBlocks(j.note.content||'',j.note.doc_type,j.note.language);
-    renderBlocks();renderAttachments();renderTabs();renderTree();renderDocList();
+    const lockMap=getLockMap();
+    setDocLocked(!!j.note.trashed||!!lockMap[String(j.note.id)],false);
+    renderAttachments();renderTabs();renderTree();renderDocList();
     if(autoSwitchMobile&&isMobile())setMobilePane('editor');
   }catch(e){toast(e.message,'err')}
 }
 
 function scheduleSave(){
-  if(!state.currentNote||state.currentNote.trashed)return;
+  if(!state.currentNote||state.currentNote.trashed||state.locked)return;
   state.dirty=true;
   $('#save-badge').textContent='编辑中…';$('#save-badge').className='save-badge saving';
   clearTimeout(state.saveTimer);
@@ -2034,8 +2170,10 @@ $('#empty-daily-btn').onclick=openDailyNote;
 $('#toggle-mid-btn').onclick=()=>$('#mid-pane').classList.toggle('collapsed');
 $('#m-back-list').onclick=()=>setMobilePane('list');
 $('#new-note-btn').onclick=()=>$('#new-menu').classList.toggle('hidden');
-$('#btn-raw-toggle').onclick=()=>setRawMode(!state.rawMode);
+$('#btn-raw-toggle').onclick=()=>{if(state.locked){toast('文档已锁定，请先解锁');return}setRawMode(!state.rawMode)};
 $('#btn-raw-back').onclick=()=>setRawMode(false);
+$('#btn-lock').onclick=()=>{if(!state.currentId)return;setDocLocked(!state.locked,true);toast(state.locked?'文档已锁定（只读防误改）':'已解除锁定，可继续编辑','ok')};
+$('#btn-unlock-banner').onclick=()=>{setDocLocked(false,true);toast('已解除锁定','ok')};
 $('#raw-ta').oninput=()=>{scheduleSave();updateOutlineAndStats()};
 $('#btn-focus').onclick=()=>{state.focusMode=!state.focusMode;$('#app').classList.toggle('focus-mode',state.focusMode);$('#btn-focus').classList.toggle('active',state.focusMode)};
 $('#btn-insert-slash').onclick=e=>{e.stopPropagation();openFloatMenu('insert',state.editingBlockId||(state.blocks[state.blocks.length-1]?.id||null),-1,'',$('#btn-insert-slash'))};
@@ -2054,12 +2192,36 @@ document.addEventListener('click',async e=>{
 
   const fi=e.target.closest('[data-fidx]');if(fi){applyFloatItem(Number(fi.dataset.fidx));return}
   const ci=e.target.closest('[data-cidx]');if(ci){const it=state.cmdItems[Number(ci.dataset.cidx)];closeCmdPalette();it?.run?.();return}
-  const qa=e.target.closest('[data-quick-add]');if(qa){createAndInsertBlock(qa.dataset.quickAdd);return}
-  const beOpen=e.target.closest('[data-be-open]');if(beOpen){e.stopPropagation();openBlockEditor(beOpen.dataset.beOpen);return}
-  const bAdd=e.target.closest('[data-blk-add]');if(bAdd){e.stopPropagation();openFloatMenu('insert',bAdd.dataset.blkAdd,-1,'',bAdd);return}
-  const bMenu=e.target.closest('[data-blk-menu]');if(bMenu){e.stopPropagation();openFloatMenu('block',bMenu.dataset.blkMenu,-1,'',bMenu);return}
+  const qa=e.target.closest('[data-quick-add]');if(qa){if(!state.locked)createAndInsertBlock(qa.dataset.quickAdd);return}
+  const hExp=e.target.closest('[data-html-expand]');
+  if(hExp){
+    e.stopPropagation();
+    const bid=hExp.dataset.htmlExpand;
+    const b=state.blocks.find(x=>x.id===bid);
+    const f=document.querySelector(`iframe.html-blk-frame[data-bid="${CSS.escape(bid)}"]`);
+    if(b&&f){
+      b.expanded=!b.expanded;
+      const fullH=Number(f.dataset.fullH)||HTML_MAX_COLLAPSED_H;
+      f.style.height=(b.expanded?fullH:Math.min(HTML_MAX_COLLAPSED_H,fullH))+'px';
+      hExp.textContent=b.expanded?'⇕ 收起':'⇕ 展开';
+    }
+    return;
+  }
+  const cFold=e.target.closest('[data-code-fold]');
+  if(cFold){e.stopPropagation();const b=state.blocks.find(x=>x.id===cFold.dataset.codeFold);if(b){b.folded=!b.folded;renderBlocks()}return}
+  const cWrap=e.target.closest('[data-code-wrap]');
+  if(cWrap){e.stopPropagation();const b=state.blocks.find(x=>x.id===cWrap.dataset.codeWrap);if(b){b.wrap=(b.wrap===false);renderBlocks()}return}
+  const cInl=e.target.closest('[data-code-inline]');
+  if(cInl){
+    if(state.locked)return;
+    const bid=cInl.dataset.codeInline;
+    state.editingBlockId=bid;renderBlocks(bid,true);return;
+  }
+  const beOpen=e.target.closest('[data-be-open]');if(beOpen){e.stopPropagation();if(!state.locked)openBlockEditor(beOpen.dataset.beOpen);return}
+  const bAdd=e.target.closest('[data-blk-add]');if(bAdd){e.stopPropagation();if(!state.locked)openFloatMenu('insert',bAdd.dataset.blkAdd,-1,'',bAdd);return}
+  const bMenu=e.target.closest('[data-blk-menu]');if(bMenu){e.stopPropagation();if(!state.locked)openFloatMenu('block',bMenu.dataset.blkMenu,-1,'',bMenu);return}
   const bCopy=e.target.closest('[data-blk-copy]');if(bCopy){e.stopPropagation();const b=state.blocks.find(x=>x.id===bCopy.dataset.blkCopy);if(b)navigator.clipboard.writeText(b.text||'').then(()=>toast('已复制该块源码','ok'));return}
-  const cFmt=e.target.closest('[data-code-fmt]');if(cFmt){e.stopPropagation();const b=state.blocks.find(x=>x.id===cFmt.dataset.codeFmt);if(b){b.text=formatCodeContent(b.text,'code',b.language);renderBlocks();scheduleSave();toast('代码已美化缩进','ok')}return}
+  const cFmt=e.target.closest('[data-code-fmt]');if(cFmt){e.stopPropagation();if(state.locked)return;const b=state.blocks.find(x=>x.id===cFmt.dataset.codeFmt);if(b){b.text=formatCodeContent(b.text,'code',b.language);renderBlocks();scheduleSave();toast('代码已美化缩进','ok')}return}
 
   const wl=e.target.closest('[data-wikilink]');
   if(wl){
@@ -2072,6 +2234,7 @@ document.addEventListener('click',async e=>{
   }
   const edBlk=e.target.closest('[data-edit-blk]');
   if(edBlk&&!e.target.closest('a')){
+    if(state.locked)return;
     const bid=edBlk.dataset.editBlk;
     state.editingBlockId=bid;renderBlocks(bid,true);return;
   }
@@ -2118,7 +2281,8 @@ $('#cmd-input').onkeydown=e=>{
 
 document.addEventListener('keydown',e=>{
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openCmdPalette();return}
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'&&state.currentId){e.preventDefault();state.dirty=true;saveCurrentNote();return}
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='l'&&state.currentId){e.preventDefault();setDocLocked(!state.locked,true);toast(state.locked?'文档已锁定（只读防误改）':'已解除锁定','ok');return}
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'&&state.currentId&&!state.locked){e.preventDefault();state.dirty=true;saveCurrentNote();return}
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='d'&&!e.shiftKey){e.preventDefault();openDailyNote();return}
   if(e.key==='Escape'&&!$('#be-mask').classList.contains('hidden')){closeBlockEditor(false);return}
 });
